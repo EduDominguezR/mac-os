@@ -2903,6 +2903,11 @@ namespace MacDock
             });
             addOpt("Reloj de 12 horas (AM/PM)", cfg.Clock12h, () => { cfg.Clock12h = !cfg.Clock12h; Program.Clock12 = cfg.Clock12h; cfg.Save(); lastClock = ""; Render(); if (bar != null) bar.Invalidate(); });
             opts.DropDownItems.Add(BuildAnimMenu());
+            addOpt("Iniciar MacDock con Windows", Setup.AutoStartEnabled(), () =>
+            {
+                try { Setup.SetAutoStart(!Setup.AutoStartEnabled()); }
+                catch (Exception ex) { MessageBox.Show(ex.Message, "MacDock"); }
+            });
             addOpt("Editar apps del dock (carpeta)", false, () => Process.Start("explorer.exe", "\"" + appsDir + "\""));
             addOpt("Importar de nuevo apps de la barra", false, () => { ImportTaskbarPins(); ScheduleReload(); });
             Add(m, "Abrir Finder", () => Finder.OpenOrFocus(light, s));

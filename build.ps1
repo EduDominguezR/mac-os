@@ -16,6 +16,7 @@ New-Item -ItemType Directory -Force $build, $dist | Out-Null
 $cs = "Native.cs", "Dock.cs", "DockPreview.cs", "Setup.cs", "Saver.cs", "SysToggles.cs", "Stack.cs", "MenuBar.cs", "Ui.cs", "FileOps.cs", "QuickLook.cs", "Spotlight.cs", "Finder.cs", "ShellMenu.cs", "WinWatch.cs", "WindowAnimations.cs", "PowerActions.cs" | ForEach-Object { Join-Path $src $_ }
 $res = @(
     "/resource:$src\ajustes.ps1,ajustes.ps1",
+    "/resource:$src\carpetas-azules.ps1,carpetas-azules.ps1",
     "/resource:$src\fonts\Inter-Regular.ttf,Inter-Regular.ttf",
     "/resource:$src\fonts\Inter-Medium.ttf,Inter-Medium.ttf",
     "/resource:$src\fonts\Inter-SemiBold.ttf,Inter-SemiBold.ttf",

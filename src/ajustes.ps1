@@ -92,7 +92,13 @@ function Restart-Dock {
     if (-not (Test-Path $DockExe)) { return }
     Start-Process $DockExe -ArgumentList "--exit"
     for ($i = 0; $i -lt 30; $i++) { if (-not (Get-Process MacDock -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 100 }
-    Get-Process MacDock -ErrorAction SilentlyContinue | Stop-Process -Force
+    $pending = @(Get-Process MacDock -ErrorAction SilentlyContinue)
+    if ($pending.Count) {
+        Write-Host '  MacDock no respondio al cierre normal en 3 segundos.' -ForegroundColor Yellow
+        if ((Read-Host '  Forzar el cierre? (s/n)') -notmatch '^[sS]$') { return }
+        $pending | Stop-Process -Force
+        $pending | Wait-Process -Timeout 3
+    }
     Start-Process $DockExe -WorkingDirectory $Dir
 }
 
@@ -613,19 +619,29 @@ function New-BlueFolderIcon {
     $w.Flush(); [IO.File]::WriteAllBytes($FolderIco, $out.ToArray())
 }
 
-function Invoke-Admin([string]$script) {
-    $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
-    try { $p = Start-Process powershell -Verb RunAs -WindowStyle Hidden -ArgumentList "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $enc" -PassThru -Wait; return ($p.ExitCode -eq 0) }
-    catch { return $false }
+function Invoke-BlueFolders([ValidateSet('Aplicar','Revertir')][string]$Operacion) {
+    $helper = Join-Path $PSScriptRoot 'carpetas-azules.ps1'
+    if (!(Test-Path -LiteralPath $helper -PathType Leaf)) { throw 'Falta carpetas-azules.ps1.' }
+    Write-Host "  $Operacion Carpetas azules: Windows pedira permiso para cambiar los valores 3 y 4 de" -ForegroundColor Cyan
+    Write-Host '  HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Icons.'
+    if ((Read-Host '  Continuar? (s/n)') -notmatch '^[sS]$') { return $false }
+    $hostExe = Join-Path $PSHOME 'powershell.exe'
+    $p = Start-Process -FilePath $hostExe -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$helper`" -Operacion $Operacion" -PassThru -Wait
+    try { return ($p.ExitCode -eq 0) } finally { $p.Dispose() }
 }
 
 function Apply-BlueFolders {
+    $blueBackup = Join-Path $PSScriptRoot 'carpetas-azules-respaldo.xml'
+    if ((Has-Backup 'blue') -and !(Test-Path -LiteralPath $blueBackup)) {
+        throw 'La version anterior no guardo los iconos originales. No se sobrescribiran.'
+    }
     New-BlueFolderIcon
-    Write-Host "  Windows te pedira permiso de administrador (una sola vez) para cambiar el icono de las carpetas." -ForegroundColor Cyan
-    $ok = Invoke-Admin "New-Item -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Icons' -Force | Out-Null; Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Icons' -Name '3' -Value '$FolderIco,0'; Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Icons' -Name '4' -Value '$FolderIco,0'"
+    try { $ok = Invoke-BlueFolders Aplicar }
+    finally {
+        if (Test-Path -LiteralPath $blueBackup) { Add-Backup ([pscustomobject]@{ id = "blue"; t = "blue" }) }
+    }
     if (-not $ok) { Write-Host "  No se aplico (se cancelo el permiso de administrador)." -ForegroundColor Yellow; return $false }
-    Add-Backup ([pscustomobject]@{ id = "blue"; t = "blue" })
-    Start-Process ie4uinit.exe -ArgumentList "-show" -WindowStyle Hidden
+    Start-Process ie4uinit.exe -ArgumentList "-show"
     $script:NeedExplorerRestart = $true
     return $true
 }
@@ -704,8 +720,13 @@ function Apply-Startup {
 # ---------------- revertir ----------------
 function Revert-All {
     $list = @(Load-Backup)
-    if ($list.Count -eq 0) { Write-Host "  No hay nada que revertir." ; return }
+    $blueBackup = Join-Path $PSScriptRoot 'carpetas-azules-respaldo.xml'
+    if ((Test-Path -LiteralPath $blueBackup) -and !($list | Where-Object { $_.t -eq 'blue' })) {
+        $list += [pscustomobject]@{ id = 'blue'; t = 'blue' }
+    }
+    if ($list.Count -eq 0) { Write-Host "  No hay nada que revertir." ; return $true }
     [array]::Reverse($list)
+    $ok = $true
     foreach ($e in $list) {
         try {
             switch ($e.t) {
@@ -714,12 +735,16 @@ function Revert-All {
                         $v = $e.value; if ($e.kind -eq "Binary") { $v = [byte[]]@($e.value) }
                         if (-not (Test-Path $e.path)) { New-Item -Path $e.path -Force | Out-Null }
                         New-ItemProperty -Path $e.path -Name $e.name -Value $v -PropertyType $e.kind -Force | Out-Null
-                    } else { Remove-ItemProperty -Path $e.path -Name $e.name -ErrorAction SilentlyContinue }
+                    } elseif ((Test-Path -LiteralPath $e.path) -and
+                        ((Get-Item -LiteralPath $e.path).GetValueNames() -contains $e.name)) {
+                        Remove-ItemProperty -LiteralPath $e.path -Name $e.name
+                    }
                 }
-                "regkey" { if (-not $e.existed) { Remove-Item -Path $e.path -Recurse -Force -ErrorAction SilentlyContinue; $script:NeedExplorerRestart = $true } }
+                "regkey" { if (-not $e.existed -and (Test-Path -LiteralPath $e.path)) { Remove-Item -LiteralPath $e.path -Recurse -Force; $script:NeedExplorerRestart = $true } }
                 "power" {
                     if ($e.value -ne $null) {
                         if ($e.dc) { powercfg /setdcvalueindex SCHEME_CURRENT $e.sub $e.set $e.value | Out-Null } else { powercfg /setacvalueindex SCHEME_CURRENT $e.sub $e.set $e.value | Out-Null }
+                        if ($LASTEXITCODE -ne 0) { throw "powercfg devolvio $LASTEXITCODE." }
                     }
                 }
                 "dock" {
@@ -727,35 +752,60 @@ function Revert-All {
                     if ($e.value -ne $null) { $lines += "$($e.key)=$($e.value)" }
                     Set-Content $DockIni $lines
                 }
-                "anim" { Set-Anim ([int]$e.client) ([int]$e.minmax) }
+                "anim" {
+                    Set-Anim ([int]$e.client) ([int]$e.minmax)
+                    $current = Get-Anim
+                    if ($current.client -ne $e.client -or $current.minmax -ne $e.minmax) { throw 'Windows no confirmo las animaciones originales.' }
+                }
                 "pin" { Unpin-Home $e.path; $script:NeedExplorerRestart = $true }
                 "bags" {
-                    reg.exe delete "$BagsKey\Bags" /f 2>$null | Out-Null
-                    if (Test-Path $e.file) { reg.exe import $e.file 2>$null | Out-Null }
+                    if (!(Test-Path -LiteralPath $e.file -PathType Leaf)) { throw 'Falta el respaldo de las vistas.' }
+                    if (Test-Path -LiteralPath "Registry::$BagsKey\Bags") {
+                        reg.exe delete "$BagsKey\Bags" /f | Out-Null
+                        if ($LASTEXITCODE -ne 0) { throw 'No se pudieron quitar las vistas nuevas.' }
+                    }
+                    reg.exe import $e.file | Out-Null
+                    if ($LASTEXITCODE -ne 0) { throw 'No se pudieron restaurar las vistas.' }
                     $script:NeedExplorerRestart = $true
                 }
                 "blue" {
-                    Invoke-Admin "Remove-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Icons' -Name '3','4' -ErrorAction SilentlyContinue" | Out-Null
-                    Start-Process ie4uinit.exe -ArgumentList "-show" -WindowStyle Hidden
+                    if (!(Invoke-BlueFolders Revertir)) { throw 'No se restauraron los iconos de carpeta.' }
+                    Start-Process ie4uinit.exe -ArgumentList "-show"
                     $script:NeedExplorerRestart = $true
                 }
                 "lock" {
                     # si Windows Spotlight estaba activo, ya vuelve solo; si habia una imagen, se restaura
-                    if ((Get-RegValue $cdm "RotatingLockScreenEnabled") -ne 1 -and (Test-Path $e.orig)) { Set-LockImage $e.orig }
+                    if ((Get-RegValue $cdm "RotatingLockScreenEnabled") -ne 1) {
+                        if (!(Test-Path -LiteralPath $e.orig -PathType Leaf)) { throw 'Falta la imagen original de bloqueo.' }
+                        Set-LockImage $e.orig
+                    }
                 }
+                default { throw "Tipo de respaldo desconocido: $($e.t)" }
             }
-        } catch { Write-Host "  (no se pudo revertir $($e.id): $($_.Exception.Message))" -ForegroundColor Yellow }
+        } catch {
+            $ok = $false
+            Write-Host "  (no se pudo revertir $($e.id): $($_.Exception.Message))" -ForegroundColor Yellow
+        }
     }
-    powercfg /setactive SCHEME_CURRENT | Out-Null
+    if ($list | Where-Object { $_.t -eq 'power' }) {
+        powercfg /setactive SCHEME_CURRENT | Out-Null
+        if ($LASTEXITCODE -ne 0) { $ok = $false }
+    }
     try { Refresh-Look } catch { }
-    Remove-Item $BackupFile -Force
-    if (Get-Process MacDock -ErrorAction SilentlyContinue) { Restart-Dock }
+    if (!$ok) {
+        Write-Host '  Quedan ajustes pendientes. Se conservaron los respaldos.' -ForegroundColor Yellow
+        return $false
+    }
+    if (Test-Path -LiteralPath $BackupFile) { Remove-Item -LiteralPath $BackupFile -Force }
+    if (Test-Path -LiteralPath $blueBackup) { Remove-Item -LiteralPath $blueBackup -Force }
+    if (!$Revertir -and (Get-Process MacDock -ErrorAction SilentlyContinue)) { Restart-Dock }
     $script:NeedExplorerRestart = $true
     Write-Host "  Listo: todo lo de este menu volvio a como estaba." -ForegroundColor Green
+    return $true
 }
 
 # ---------------- menu ----------------
-if ($Revertir) { if (Test-Path $BackupFile) { Revert-All }; return }
+if ($Revertir) { if (Revert-All) { exit 0 } else { exit 1 } }
 if ($NoMenu) { return }
 while ($true) {
     Clear-Host
@@ -814,7 +864,7 @@ while ($true) {
     $op = (Read-Host "  Elige una opcion (puedes poner varias: 1,2,7)").Trim().ToUpper()
     if ($op -eq "S" -or $op -eq "") { break }
     try {
-        if ($op -eq "R") { Revert-All }
+        if ($op -eq "R") { Revert-All | Out-Null }
         elseif ($op -eq "A") { foreach ($n in 1, 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 30, 31) { Apply $n } }
         elseif ($op -eq "M") { foreach ($n in (17..26 + 28 + 29 + 32 + 33)) { Apply $n } }
         else { foreach ($n in ($op -split '[, ]+' | Where-Object { $_ -match '^\d+$' } | ForEach-Object { [int]$_ })) { if ($n -ge 1 -and $n -le 33) { Apply $n } } }

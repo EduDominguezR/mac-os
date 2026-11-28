@@ -557,7 +557,7 @@ namespace MacDock
             Item(m, "Ajustes de Windows (MacDock)", () =>
             {
                 string ps = Path.Combine(Program.DataDir, "ajustes.ps1");
-                if (File.Exists(ps)) Process.Start(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"), "-NoProfile -ExecutionPolicy Bypass -File \"" + ps + "\"");
+                if (File.Exists(ps)) using (Setup.OpenAjustes("")) { }
             });
             if (AddDockOptions != null)
             {

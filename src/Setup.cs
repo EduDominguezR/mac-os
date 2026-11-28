@@ -32,15 +32,24 @@ namespace MacDock
 
         static void ExtractAjustes()
         {
-            try
+            foreach (string name in new[] { "ajustes.ps1", "carpetas-azules.ps1" })
             {
-                using (var s = typeof(Setup).Assembly.GetManifestResourceStream("ajustes.ps1"))
+                string path = Path.Combine(Dir, name);
+                using (var s = typeof(Setup).Assembly.GetManifestResourceStream(name))
                 {
-                    if (s == null) return;
-                    using (var f = File.Create(AjustesPs1)) s.CopyTo(f);
+                    if (s == null || s.Length == 0) throw new IOException("Falta el recurso " + name);
+                    using (var f = File.Create(path)) s.CopyTo(f);
                 }
+                if (!File.Exists(path)) throw new IOException("No se pudo instalar " + name);
             }
-            catch (Exception ex) { Program.Log(ex); }
+        }
+
+        internal static Process OpenAjustes(string extra)
+        {
+            if (!File.Exists(AjustesPs1)) throw new FileNotFoundException("Falta el script instalado de ajustes.", AjustesPs1);
+            return Process.Start(new ProcessStartInfo(PowerShellExe, AjustesArgs(extra)) {
+                UseShellExecute = true, WorkingDirectory = Dir
+            });
         }
 
         // ---- fuente Inter (licencia libre SIL OFL), instalada solo para este usuario ----
@@ -115,14 +124,14 @@ namespace MacDock
             catch (Exception ex) { Program.Log(ex); return false; }
         }
 
-        static void Reg(string args)
+        static bool Reg(string args)
         {
             try
             {
-                var p = Process.Start(new ProcessStartInfo("reg.exe", args) { CreateNoWindow = true, UseShellExecute = false, WindowStyle = ProcessWindowStyle.Hidden });
-                p.WaitForExit(10000);
+                using (var p = Process.Start(new ProcessStartInfo("reg.exe", args) { CreateNoWindow = true, UseShellExecute = false, WindowStyle = ProcessWindowStyle.Hidden }))
+                    return p != null && p.WaitForExit(10000) && p.ExitCode == 0;
             }
-            catch { }
+            catch { return false; }
         }
 
         static void SetDword(string key, string name, int value)
@@ -138,12 +147,38 @@ namespace MacDock
             for (int i = 0; i < 30; i++)
             {
                 bool any = false;
-                foreach (var p in Process.GetProcessesByName("MacDock")) if (p.Id != me) any = true;
+                foreach (var p in Process.GetProcessesByName("MacDock"))
+                    using (p) if (p.Id != me) any = true;
                 if (!any) return;
                 Thread.Sleep(100);
             }
-            foreach (var p in Process.GetProcessesByName("MacDock")) if (p.Id != me) try { p.Kill(); } catch { }
-            Thread.Sleep(300);
+            if (MessageBox.Show("MacDock no respondio al cierre normal en 3 segundos.\n\nForzar su cierre?",
+                Title, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+                throw new OperationCanceledException("MacDock sigue abierto. No se continuara.");
+            foreach (var p in Process.GetProcessesByName("MacDock"))
+                using (p)
+                {
+                    if (p.Id == me || p.HasExited) continue;
+                    p.Kill();
+                    if (!p.WaitForExit(3000)) throw new IOException("MacDock no se pudo cerrar.");
+                }
+        }
+
+        internal static bool AutoStartEnabled()
+        {
+            using (var k = Registry.CurrentUser.OpenSubKey(RunKey))
+                return k != null && string.Equals(k.GetValue("MacDock") as string, "\"" + Exe + "\"", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static void SetAutoStart(bool enabled)
+        {
+            if (enabled)
+            {
+                if (!File.Exists(Exe)) throw new FileNotFoundException("No se encontro el MacDock instalado.", Exe);
+                using (var k = Registry.CurrentUser.CreateSubKey(RunKey)) k.SetValue("MacDock", "\"" + Exe + "\"");
+            }
+            else using (var k = Registry.CurrentUser.OpenSubKey(RunKey, true))
+                if (k != null) k.DeleteValue("MacDock", false);
         }
 
         public static void Install()
@@ -154,11 +189,14 @@ namespace MacDock
                 "  - La barra de tareas de Windows se oculta\n" +
                 "  - Modo oscuro y menos sugerencias/anuncios de Windows\n" +
                 "  - Fuente Inter (estilo Mac, licencia libre) solo para tu usuario\n" +
-                "  - Se inicia solo con Windows\n\n" +
+                "  - El inicio automatico es opcional\n\n" +
                 "Antes se hace un respaldo de tu configuracion. Puedes desinstalarlo\n" +
                 "cuando quieras desde Configuracion > Aplicaciones o con \"Desinstalar MacDock\".\n\n" +
                 "Continuar?", Title, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
 
+            bool autoStart = MessageBox.Show("Iniciar MacDock al entrar en Windows?\n\n" +
+                "Puedes cambiarlo despues en Opciones del dock.", Title,
+                MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button1) == DialogResult.Yes;
             try
             {
                 StopRunningDock();
@@ -166,11 +204,14 @@ namespace MacDock
                 Directory.CreateDirectory(Backup);
                 // recuperar la configuracion guardada en Imagenes\MacDock\migrar (apps del dock, opciones, respaldos)
                 string mig = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "MacDock", "migrar");
+                bool migrated = false;
                 if (Directory.Exists(mig))
                 {
-                    if (!CopyDir(mig, Dir)) Program.Log(new Exception("Migracion parcial desde " + mig + ": se conserva el origen"));
-                    else try { Directory.Delete(mig, true); } catch (Exception ex) { Program.Log(ex); }
+                    migrated = CopyDir(mig, Dir);
+                    if (!migrated) Program.Log(new Exception("Migracion parcial desde " + mig + ": se conserva el origen"));
                 }
+                ExtractAjustes();
+                if (migrated) try { Directory.Delete(mig, true); } catch (Exception ex) { Program.Log(ex); }
 
                 string self = Application.ExecutablePath;
                 if (!string.Equals(Path.GetFullPath(self), Path.GetFullPath(Exe), StringComparison.OrdinalIgnoreCase))
@@ -204,7 +245,7 @@ namespace MacDock
                 SetDword(cdm, "SystemPaneSuggestionsEnabled", 0);
 
                 // 3) inicio automatico + entrada en "Aplicaciones instaladas"
-                using (var k = Registry.CurrentUser.CreateSubKey(RunKey)) k.SetValue("MacDock", "\"" + Exe + "\"");
+                SetAutoStart(autoStart);
                 using (var k = Registry.CurrentUser.CreateSubKey(UninstKey))
                 {
                     k.SetValue("DisplayName", "MacDock (dock estilo Mac)");
@@ -220,7 +261,6 @@ namespace MacDock
 
                 // 4) fuente Inter + menu de ajustes (bateria, apariencia, privacidad) + accesos directos en el menu Inicio
                 InstallFonts();
-                ExtractAjustes();
                 try
                 {
                     string startMenu = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
@@ -235,7 +275,7 @@ namespace MacDock
                 if (MessageBox.Show("Listo, el dock ya esta funcionando.\n\nTip: clic derecho sobre el dock para ver las opciones.\n\n" +
                     "Quieres abrir ahora los Ajustes de Windows (bateria, Win+V, extensiones, privacidad)?\n" +
                     "Tambien los encuentras despues en el menu Inicio.", Title, MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes && File.Exists(AjustesPs1))
-                    Process.Start(new ProcessStartInfo(PowerShellExe, AjustesArgs("")) { UseShellExecute = true });
+                    using (OpenAjustes("")) { }
             }
             catch (Exception ex)
             {
@@ -256,17 +296,30 @@ namespace MacDock
             {
                 StopRunningDock();
                 // deshacer tambien lo aplicado desde "Ajustes de Windows"
-                if (File.Exists(Path.Combine(Dir, "ajustes-respaldo.json")) && File.Exists(AjustesPs1))
+                if (File.Exists(Path.Combine(Dir, "ajustes-respaldo.json")) ||
+                    File.Exists(Path.Combine(Dir, "carpetas-azules-respaldo.xml")))
                 {
                     try
                     {
-                        var p = Process.Start(new ProcessStartInfo(PowerShellExe, AjustesArgs(" -Revertir")) { CreateNoWindow = true, UseShellExecute = false, WindowStyle = ProcessWindowStyle.Hidden });
-                        p.WaitForExit(60000);
+                        using (var p = OpenAjustes(" -Revertir"))
+                            if (p == null || !p.WaitForExit(300000) || p.ExitCode != 0)
+                                throw new InvalidOperationException("PowerShell no confirmo la reversion.");
                     }
-                    catch { }
+                    catch (Exception ex)
+                    {
+                        OfferUninstallRescue(ex.Message);
+                        return;
+                    }
                     StopRunningDock();
                 }
-                try { using (var k = Registry.CurrentUser.OpenSubKey(RunKey, true)) if (k != null) k.DeleteValue("MacDock", false); } catch { }
+                if (Directory.Exists(Backup))
+                    foreach (var f in Directory.GetFiles(Backup, "*.reg"))
+                        if (!Reg("import \"" + f + "\""))
+                        {
+                            OfferUninstallRescue("No se pudo restaurar " + Path.GetFileName(f) + ".");
+                            return;
+                        }
+                SetAutoStart(false);
                 try { Registry.CurrentUser.DeleteSubKeyTree(UninstKey, false); } catch { }
                 try
                 {
@@ -277,9 +330,6 @@ namespace MacDock
                     File.Delete(Path.Combine(startMenu, "Ajustes de Windows (bateria y mas).lnk"));
                 }
                 catch { }
-
-                if (Directory.Exists(Backup))
-                    foreach (var f in Directory.GetFiles(Backup, "*.reg")) Reg("import \"" + f + "\"");
 
                 IntPtr tray = N.FindWindow("Shell_TrayWnd", null);
                 if (tray != IntPtr.Zero) N.ShowWindow(tray, 5);
@@ -299,6 +349,14 @@ namespace MacDock
                 Program.Log(ex);
                 MessageBox.Show("Hubo un problema al desinstalar:\n" + ex.Message, Title, MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
+        }
+
+        static void OfferUninstallRescue(string reason)
+        {
+            if (MessageBox.Show(reason + "\n\nSe conservaron los respaldos y la opcion Desinstalar." +
+                "\n\nDesactivar el inicio automatico de MacDock y dejarlo cerrado para reintentar despues?",
+                Title, MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+            SetAutoStart(false);
         }
     }
 }
