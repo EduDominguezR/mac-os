@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -4414,6 +4415,512 @@ namespace MacDock
     using System.Threading;
     using System.Windows.Forms;
 
+    static class En1DryRun
+    {
+        const BindingFlags Hidden = BindingFlags.Instance | BindingFlags.NonPublic;
+        [DllImport("user32.dll")] static extern int GetGuiResources(IntPtr process, int kind);
+        [DllImport("dwmapi.dll")] static extern int DwmFlush();
+
+#if !EN1_BASE
+        sealed class FakePower : IPowerBackend
+        {
+            internal int Locks, Suspends, Restarts, Shutdowns, Logoffs;
+            internal bool Sleep = true, Fail;
+            internal void Clear()
+            {
+                Locks = Suspends = Restarts = Shutdowns = Logoffs = 0;
+                Sleep = true; Fail = false;
+            }
+            public bool Lock() { Locks++; return !Fail; }
+            public bool Suspend() { Suspends++; return !Fail; }
+            public bool Restart() { Restarts++; return !Fail; }
+            public bool Shutdown() { Shutdowns++; return !Fail; }
+            public bool Logoff() { Logoffs++; return !Fail; }
+            public bool SleepSupported { get { return Sleep; } }
+        }
+#endif
+
+        static void Check(bool condition, string message)
+        {
+            if (!condition) throw new InvalidOperationException(message);
+        }
+
+        static bool WaitFor(Func<bool> ready, int timeout = 5000)
+        {
+            var clock = Stopwatch.StartNew();
+            while (!ready() && clock.ElapsedMilliseconds < timeout)
+            {
+                Application.DoEvents();
+                System.Threading.Thread.Sleep(15);
+            }
+            return ready();
+        }
+
+        static LauncherSurface Surface(Launcher form)
+        {
+            return (LauncherSurface)typeof(Launcher).GetField("surface", Hidden).GetValue(form);
+        }
+
+        internal static int Run(string output)
+        {
+            bool baseline = Environment.GetEnvironmentVariable("MACDOCK_TEST_EN1_BASE") == "1";
+            using (var report = new StreamWriter(output) { AutoFlush = true })
+            {
+#if !EN1_BASE
+                Startup(report);
+                Power(report);
+                Prompt();
+#endif
+                LayeredSurface(report, baseline);
+                LauncherEdge(report, baseline);
+                Strip(report, baseline);
+                if (!baseline) report.WriteLine("EN1 correcto.");
+            }
+            return 0;
+        }
+
+#if !EN1_BASE
+        static void Startup(TextWriter report)
+        {
+            string dir = Environment.GetEnvironmentVariable("MACDOCK_TEST_STARTUP_DIR");
+            Check(!string.IsNullOrEmpty(dir), "Falta MACDOCK_TEST_STARTUP_DIR");
+            Directory.CreateDirectory(dir);
+            string link = Path.Combine(dir, "MacDock.lnk");
+            string other = Path.Combine(dir, "Otro programa.lnk");
+            Shell.CreateLnkArgs(other, Path.Combine(Environment.SystemDirectory, "notepad.exe"), "");
+            try
+            {
+                if (File.Exists(link)) File.Delete(link);
+                Check(Setup.AutoStartStatus() == Setup.AutoStartState.Disabled, "Debe empezar desactivado");
+                Setup.SetAutoStart(true);
+                Check(File.Exists(link), "No se creó MacDock.lnk");
+                string target, args, working;
+                Check(Shell.TryReadLnk(link, out target, out args, out working), "No se pudo releer el acceso directo");
+                Check(string.Equals(target, Application.ExecutablePath, StringComparison.OrdinalIgnoreCase), "Destino distinto del ejecutable");
+                Check(args.Length == 0, "El acceso directo no debe llevar argumentos");
+                Check(string.Equals(Path.GetFullPath(working), Path.GetFullPath(Path.GetDirectoryName(Application.ExecutablePath)),
+                    StringComparison.OrdinalIgnoreCase), "Carpeta de trabajo distinta");
+                Check(Setup.AutoStartStatus() == Setup.AutoStartState.Enabled, "Estado activo no detectado");
+                Setup.SetAutoStart(false);
+                Check(!File.Exists(link) && File.Exists(other), "Desactivar debe borrar solo MacDock.lnk");
+
+                Shell.CreateLnkArgs(link, Path.Combine(Environment.SystemDirectory, "notepad.exe"), "");
+                Check(Setup.AutoStartStatus() == Setup.AutoStartState.Stale, "Ruta distinta no detectada");
+                Check(string.Equals(Setup.AutoStartTarget(), Path.Combine(Environment.SystemDirectory, "notepad.exe"),
+                    StringComparison.OrdinalIgnoreCase), "Ruta distinta mal leída");
+                Setup.RepairAutoStart();
+                Check(Setup.AutoStartStatus() == Setup.AutoStartState.Enabled, "Reparar no apuntó a esta copia");
+                Setup.RemoveAutoStart();
+                Check(!File.Exists(link), "Quitar no eliminó MacDock.lnk");
+
+                string saved = Environment.GetEnvironmentVariable("MACDOCK_TEST_STARTUP_DIR");
+                Environment.SetEnvironmentVariable("MACDOCK_TEST_STARTUP_DIR", null);
+                bool refused = false;
+                try { Setup.SetAutoStart(true); }
+                catch (InvalidOperationException ex) { refused = ex.Message.Contains("--datos"); }
+                Environment.SetEnvironmentVariable("MACDOCK_TEST_STARTUP_DIR", saved);
+                Check(refused, "Con --datos debe rechazar y explicar por qué");
+                Check(!File.Exists(link), "Con --datos no debe escribir");
+
+                using (var process = Process.GetCurrentProcess())
+                {
+                    int handles = 0, gdi = 0, user = 0;
+                    long priv = 0;
+                    for (int i = 0; i <= 60; i++)
+                    {
+                        Setup.SetAutoStart(true);
+                        Setup.SetAutoStart(false);
+                        if (i == 0 || i == 30 || i == 60)
+                        {
+                            process.Refresh();
+                            if (i == 0) { handles = process.HandleCount; gdi = GetGuiResources(process.Handle, 0);
+                                user = GetGuiResources(process.Handle, 1); priv = process.PrivateMemorySize64; }
+                            report.WriteLine("Inicio {0}: H={1} GDI/USER={2}/{3} Private={4:F2} MiB", i,
+                                process.HandleCount, GetGuiResources(process.Handle, 0), GetGuiResources(process.Handle, 1),
+                                process.PrivateMemorySize64 / 1048576.0);
+                        }
+                    }
+                    process.Refresh();
+                    Check(process.HandleCount - handles <= 4, "Handles del inicio con Windows");
+                    Check(GetGuiResources(process.Handle, 0) - gdi <= 2 && GetGuiResources(process.Handle, 1) - user <= 2,
+                        "GDI/USER del inicio con Windows");
+                    long beforeGc = process.PrivateMemorySize64;
+                    GC.Collect();
+                    GC.WaitForPendingFinalizers();
+                    GC.Collect();
+                    process.Refresh();
+                    report.WriteLine("Inicio tras GC: Private={0:F2} MiB (antes {1:F2}); H={2}.",
+                        process.PrivateMemorySize64 / 1048576.0, beforeGc / 1048576.0, process.HandleCount);
+                    Check(process.PrivateMemorySize64 - priv <= 3L * 1024 * 1024, "Private del inicio con Windows");
+                }
+                report.WriteLine("Inicio: .lnk, destino, carpeta, Ruta distinta, Reparar, Quitar, rechazo --datos y 60 ciclos.");
+            }
+            finally { if (File.Exists(other)) File.Delete(other); }
+        }
+
+        static void Install(FakePower fake, Func<string, bool> confirm, Action<string> message)
+        {
+            PowerActions.ResetForTest();
+            fake.Clear();
+            PowerActions.Backend = fake;
+            PowerActions.Confirm = confirm;
+            PowerActions.Message = message;
+        }
+
+        static void Power(TextWriter report)
+        {
+            var fake = new FakePower();
+            int messages = 0, closed = 0;
+            Action<string> message = text => messages++;
+
+            Install(fake, label => { throw new InvalidOperationException("Bloquear no confirma"); }, message);
+            PowerActions.Request(PowerKind.Lock, () => closed++);
+            Check(fake.Locks == 1 && closed == 1, "Bloquear");
+
+            Install(fake, label => { throw new InvalidOperationException("Suspender no confirma"); }, message);
+            PowerActions.Request(PowerKind.Suspend, () => closed++);
+            Check(fake.Suspends == 1, "Suspender");
+
+            Install(fake, label => false, message);
+            PowerActions.Request(PowerKind.Restart, () => closed++);
+            Check(fake.Restarts == 0, "Cancelar no debe reiniciar");
+            Install(fake, label => true, message);
+            PowerActions.Request(PowerKind.Restart, () => closed++);
+            Check(fake.Restarts == 1, "Reiniciar confirmado");
+
+            Install(fake, label => true, message);
+            PowerActions.Request(PowerKind.Shutdown, () => closed++);
+            Check(fake.Shutdowns == 1, "Apagar confirmado");
+
+            Install(fake, label => true, message);
+            PowerActions.Request(PowerKind.Logoff, () => closed++);
+            Check(fake.Logoffs == 1, "Cerrar sesión confirmado");
+
+            int before = messages;
+            Install(fake, label => true, message);
+            fake.Fail = true;
+            PowerActions.Request(PowerKind.Restart, null);
+            Check(fake.Restarts == 1 && messages == before + 1, "Fallo de privilegios debe avisar sin caer");
+            fake.Fail = false;
+
+            before = messages;
+            Install(fake, label => true, message);
+            fake.Sleep = false;
+            closed = 0;
+            PowerActions.Request(PowerKind.Suspend, () => closed++);
+            Check(fake.Suspends == 0 && messages == before + 1 && closed == 0, "Sin S3 no debe suspender ni cerrar");
+            fake.Sleep = true;
+
+            Install(fake, label => true, message);
+            PowerActions.Request(PowerKind.Restart, null);
+            PowerActions.Request(PowerKind.Restart, null);
+            Check(fake.Restarts == 1, "Doble activación debe ejecutar una vez");
+
+            Install(fake, label => false, message);
+            PowerActions.Request(PowerKind.Restart, null);
+            PowerActions.Request(PowerKind.Restart, null);
+            Check(fake.Restarts == 0, "Cancelar repetido no debe ejecutar");
+
+            Install(fake, label => true, message);
+            SystemActions.Lock();
+            SystemActions.Restart();
+            SystemActions.Shutdown();
+            SystemActions.SignOut();
+            Check(fake.Locks == 1 && fake.Restarts == 1 && fake.Shutdowns == 1 && fake.Logoffs == 1,
+                "Acciones del menú del sistema");
+
+            string root = Path.Combine(Program.DataDir, "EN1-Inicio");
+            string recent = Path.Combine(Program.DataDir, "EN1-Recent");
+            Directory.CreateDirectory(root); Directory.CreateDirectory(recent);
+            Shell.CreateLnk(Path.Combine(root, "Alfa.lnk"), Path.Combine(Environment.SystemDirectory, "notepad.exe"));
+
+            Install(fake, label => true, message);
+            using (var form = new Launcher(false, 1, new[] { root }, recent, includePackaged: false, webEngine: 3))
+            {
+                form.Show();
+                var surface = Surface(form);
+                WaitFor(() => (bool)typeof(Launcher).GetField("loaded", Hidden).GetValue(form));
+                surface.Cells.Single(cell => cell.Style == LauncherSurface.Style.Lock).Run();
+                Check(fake.Locks == 1, "El pie del lanzador no bloqueó");
+                Check(WaitFor(() => form.IsDisposed), "El lanzador no se cerró al bloquear");
+            }
+
+            Install(fake, label => true, message);
+            using (var form = new Launcher(false, 1, new[] { root }, recent, includePackaged: false, webEngine: 3))
+            {
+                form.Show();
+                var surface = Surface(form);
+                WaitFor(() => (bool)typeof(Launcher).GetField("loaded", Hidden).GetValue(form));
+                surface.Cells.Single(cell => cell.Style == LauncherSurface.Style.Power).Run();
+                Check(surface.MenuCount == 4, "El menú de energía debe tener 4 entradas");
+                surface.Navigate(Keys.Down, false);
+                surface.Navigate(Keys.Down, false);
+                surface.Navigate(Keys.Enter, false);
+                Check(fake.Restarts == 1, "Reiniciar desde el menú de energía");
+            }
+
+            Install(fake, label => true, message);
+            using (var form = new Launcher(false, 1, new[] { root }, recent, includePackaged: false, webEngine: 3))
+            {
+                form.Show();
+                var surface = Surface(form);
+                WaitFor(() => (bool)typeof(Launcher).GetField("loaded", Hidden).GetValue(form));
+                surface.Cells.Single(cell => cell.Style == LauncherSurface.Style.Power).Run();
+                surface.Navigate(Keys.Escape, false);
+                Check(surface.MenuCount == 0, "Escape cierra el menú de energía");
+            }
+
+            Install(fake, label => true, message);
+            using (var form = new Launcher(false, 1, new[] { root }, recent, includePackaged: false, webEngine: 3))
+            {
+                form.Show();
+                WaitFor(() => (bool)typeof(Launcher).GetField("loaded", Hidden).GetValue(form));
+                typeof(Launcher).GetMethod("OpenEntry", Hidden).Invoke(form,
+                    new object[] { new LauncherEntry("Reiniciar", LauncherPower.Restart), false });
+                Check(fake.Restarts == 1, "La entrada de búsqueda no reinició");
+            }
+
+            Install(fake, label => true, message);
+            fake.Sleep = false;
+            using (var form = new Launcher(false, 1, new[] { root }, recent, includePackaged: false, webEngine: 3))
+            {
+                form.Show();
+                var surface = Surface(form);
+                WaitFor(() => (bool)typeof(Launcher).GetField("loaded", Hidden).GetValue(form));
+                surface.Cells.Single(cell => cell.Style == LauncherSurface.Style.Power).Run();
+                Check(surface.MenuCount == 3 && !surface.MenuText(0).StartsWith("Suspender"),
+                    "Sin S3 se oculta Suspender");
+                surface.Navigate(Keys.Escape, false);
+            }
+            fake.Sleep = true;
+            Check(messages >= 2, "Faltan avisos de error o capacidad");
+
+            PowerActions.ResetForTest();
+            report.WriteLine("Energía: 5 acciones, confirmación, cancelar, doble activación, fallo y sin S3; " +
+                "pie, menú, búsqueda y menú del sistema con backend falso.");
+        }
+
+        static void Prompt()
+        {
+            var type = typeof(PowerActions).GetNestedType("PowerPrompt", BindingFlags.NonPublic);
+            Check(type != null, "Falta el diálogo de confirmación");
+            using (var form = (Form)Activator.CreateInstance(type,
+                BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public,
+                null, new object[] { "Reiniciar el equipo", "Texto", "Reiniciar", false }, null))
+            {
+                Check(form.AcceptButton != null && ((Button)form.AcceptButton).Text == "Cancelar", "Cancelar no es el botón por defecto");
+                Check(form.CancelButton == form.AcceptButton, "Escape no cancela");
+                Check(form.AcceptButton.DialogResult == DialogResult.Cancel, "Cancelar no devuelve Cancel");
+            }
+        }
+#endif
+
+        static int PremultipliedViolations(Bitmap bitmap)
+        {
+            var rect = new Rectangle(0, 0, bitmap.Width, bitmap.Height);
+            var data = bitmap.LockBits(rect, ImageLockMode.ReadOnly, bitmap.PixelFormat);
+            var bytes = new byte[data.Stride * bitmap.Height];
+            Marshal.Copy(data.Scan0, bytes, 0, bytes.Length);
+            bitmap.UnlockBits(data);
+            int bad = 0;
+            for (int i = 0; i < bytes.Length; i += 4)
+            {
+                int b = bytes[i], g = bytes[i + 1], r = bytes[i + 2], a = bytes[i + 3];
+                if (Math.Max(r, Math.Max(g, b)) > a + 1) bad++;
+            }
+            return bad;
+        }
+
+        static void LayeredSurface(TextWriter report, bool baseline)
+        {
+            int directBad, layeredBad;
+            using (var direct = new RenderSurface(true))
+            {
+                using (var g = direct.Prepare(320, 180)) PaintTest(g);
+                directBad = PremultipliedViolations((Bitmap)typeof(RenderSurface).GetField("image", Hidden).GetValue(direct));
+            }
+            using (var layered = new RenderSurface())
+            {
+                using (var g = layered.Prepare(320, 180)) PaintTest(g);
+                var image = (Bitmap)typeof(RenderSurface).GetField("image", Hidden).GetValue(layered);
+                layeredBad = PremultipliedViolations(image);
+            }
+            report.WriteLine("Capa ULW: directa={0} px no premultiplicados; diferida={1} px de {2}.", directBad, layeredBad, 320 * 180);
+            if (!baseline) Check(directBad == 0 && layeredBad == 0, "Capa ULW sin premultiplicar");
+        }
+
+        static void PaintTest(Graphics g)
+        {
+            g.Clear(Color.Transparent);
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            using (var b = new SolidBrush(Color.FromArgb(128, 255, 255, 255))) g.FillEllipse(b, 8, 8, 304, 164);
+            using (var b = new SolidBrush(Color.FromArgb(96, 40, 120, 255))) g.FillRectangle(b, 40, 40, 200, 80);
+        }
+
+        static int CountExact(Bitmap bitmap, Color color)
+        {
+            int found = 0;
+            for (int y = 0; y < bitmap.Height; y++)
+                for (int x = 0; x < bitmap.Width; x++)
+                    if (bitmap.GetPixel(x, y).ToArgb() == color.ToArgb()) found++;
+            return found;
+        }
+
+        static void LauncherEdge(TextWriter report, bool baseline)
+        {
+            string root = Path.Combine(Program.DataDir, "EN1-Edge");
+            string recent = Path.Combine(Program.DataDir, "EN1-Edge-Recent");
+            Directory.CreateDirectory(root); Directory.CreateDirectory(recent);
+            Shell.CreateLnk(Path.Combine(root, "Alfa.lnk"), Path.Combine(Environment.SystemDirectory, "notepad.exe"));
+            var work = Screen.PrimaryScreen.WorkingArea;
+            int cases = 0, unpainted = 0, outside = 0, framing = 0, stale = 0;
+            Color sentinel = Color.FromArgb(255, 255, 0, 255);
+            foreach (float scale in new[] { 1f, 1.25f, 1.5f })
+                foreach (bool light in new[] { true, false })
+                    foreach (bool glass in new[] { false, true })
+                        foreach (string text in new[] { "", "a" })
+                            foreach (bool bottom in new[] { false, true })
+                            {
+                                using (var form = new Launcher(light, 1, new[] { root }, recent, includePackaged: false,
+                                    webEngine: 3, glassIntensity: glass ? 65 : -1, simulatedScale: scale))
+                                {
+                                    if (bottom)
+                                    {
+                                        var box = form.Bounds;
+                                        box.Y = work.Bottom - box.Height - 2;
+                                        form.Bounds = box;
+                                    }
+                                    form.Show();
+                                    WaitFor(() => (bool)typeof(Launcher).GetField("loaded", Hidden).GetValue(form));
+                                    if (text.Length != 0)
+                                    {
+                                        var search = (TextBox)typeof(Launcher).GetField("search", Hidden).GetValue(form);
+                                        search.Text = text;
+                                        Application.DoEvents();
+                                        System.Threading.Thread.Sleep(150);
+                                        Application.DoEvents();
+                                    }
+                                    DwmFlush();
+                                    using (var bitmap = new Bitmap(form.Width, form.Height, PixelFormat.Format32bppArgb))
+                                    {
+                                        using (var g = Graphics.FromImage(bitmap)) g.Clear(sentinel);
+                                        form.DrawToBitmap(bitmap, form.ClientRectangle);
+                                        unpainted += CountExact(bitmap, sentinel);
+                                        if (!baseline && scale == 1f && !bottom && text.Length == 0)
+                                        {
+                                            string shots = Path.Combine(Environment.GetEnvironmentVariable("TEMP"), "opencode", "EN1", "shots");
+                                            Directory.CreateDirectory(shots);
+                                            bitmap.Save(Path.Combine(shots, "lanzador-" + (glass ? "glass" : "plano") +
+                                                "-" + (light ? "claro" : "oscuro") + ".png"), ImageFormat.Png);
+                                        }
+                                    }
+                                    var region = form.Region;
+                                    Check(region != null, "Lanzador sin Region");
+                                    var corners = new[] { new Point(0, 0), new Point(form.Width - 1, 0),
+                                        new Point(0, form.Height - 1), new Point(form.Width - 1, form.Height - 1) };
+                                    foreach (var point in corners) if (region.IsVisible(point)) outside++;
+                                    if (!region.IsVisible(new Point(form.Width / 2, form.Height - 1))) outside++;
+                                    if (!Screen.FromControl(form).Bounds.Contains(form.Bounds)) framing++;
+                                    cases++;
+                                    form.Close();
+                                    WaitFor(() => form.IsDisposed);
+                                }
+                            }
+            report.WriteLine("Lanzador: {0} casos; sentinela sin pintar={1} px; fuera de Region={2}; marco fuera={3}.",
+                cases, unpainted, outside, framing);
+            if (!baseline) Check(unpainted == 0 && outside == 0 && framing == 0, "Borde del lanzador");
+
+            using (var form = new Launcher(false, 1, new[] { root }, recent, includePackaged: false, webEngine: 3))
+            {
+                form.Show();
+                WaitFor(() => (bool)typeof(Launcher).GetField("loaded", Hidden).GetValue(form));
+                using (var bitmap = new Bitmap(8, 8)) using (var g = Graphics.FromImage(bitmap))
+                {
+                    int before = (int)form.Region.GetBounds(g).Height;
+                    form.Height += 30;
+                    Application.DoEvents();
+                    int after = (int)form.Region.GetBounds(g).Height;
+                    if (Math.Abs(after - form.ClientSize.Height) > 1 || after == before) stale++;
+                    report.WriteLine("Region tras cambio de alto: {0} -> {1} px (ClientHeight {2}).", before, after, form.ClientSize.Height);
+                }
+                form.Close();
+            }
+            if (!baseline) Check(stale == 0, "La Region no sigue al tamaño del lanzador");
+        }
+
+        static Bitmap Grab(Rectangle area)
+        {
+            var bitmap = new Bitmap(area.Width, area.Height, PixelFormat.Format24bppRgb);
+            using (var g = Graphics.FromImage(bitmap)) g.CopyFromScreen(area.Location, Point.Empty, area.Size);
+            return bitmap;
+        }
+
+        static int Diff(Bitmap a, Bitmap b, int tolerance)
+        {
+            int count = 0;
+            for (int y = 0; y < a.Height; y++)
+                for (int x = 0; x < a.Width; x++)
+                {
+                    Color p = a.GetPixel(x, y), q = b.GetPixel(x, y);
+                    if (Math.Abs(p.R - q.R) > tolerance || Math.Abs(p.G - q.G) > tolerance || Math.Abs(p.B - q.B) > tolerance) count++;
+                }
+            return count;
+        }
+
+        static void Strip(TextWriter report, bool baseline)
+        {
+            string root = Path.Combine(Program.DataDir, "EN1-Strip");
+            string recent = Path.Combine(Program.DataDir, "EN1-Strip-Recent");
+            Directory.CreateDirectory(root); Directory.CreateDirectory(recent);
+            Shell.CreateLnk(Path.Combine(root, "Alfa.lnk"), Path.Combine(Environment.SystemDirectory, "notepad.exe"));
+            var work = Screen.PrimaryScreen.WorkingArea;
+            using (var back = new Form
+            {
+                FormBorderStyle = FormBorderStyle.None, StartPosition = FormStartPosition.Manual,
+                Bounds = work, BackColor = Color.Magenta, ShowInTaskbar = false
+            })
+            {
+                back.Paint += (sender, e) =>
+                {
+                    e.Graphics.FillRectangle(Brushes.White, 30, 30, 90, 18);
+                    e.Graphics.FillEllipse(Brushes.Blue, 60, 80, 70, 70);
+                    e.Graphics.FillRectangle(Brushes.LightBlue, 200, 40, 120, 26);
+                };
+                back.Show();
+                Application.DoEvents();
+                DwmFlush();
+                foreach (float scale in new[] { 1f, 1.25f, 1.5f })
+                {
+                    using (var form = new Launcher(false, 1, new[] { root }, recent, includePackaged: false,
+                        webEngine: 3, glassIntensity: 65, simulatedScale: scale))
+                    {
+                        var box = form.Bounds;
+                        box.Y = work.Bottom - box.Height - 20;
+                        form.Bounds = box;
+                        var strip = new Rectangle(form.Left + 20, form.Bottom + 2, form.Width - 40, 15);
+                        if (strip.Bottom > work.Bottom) strip.Height = work.Bottom - strip.Top;
+                        using (var before = Grab(strip))
+                        {
+                            form.TopMost = true;
+                            form.Show();
+                            WaitFor(() => (bool)typeof(Launcher).GetField("loaded", Hidden).GetValue(form));
+                            DwmFlush();
+                            using (var after = Grab(strip))
+                            {
+                                int changed = Diff(before, after, 2);
+                                report.WriteLine("Franja bajo el lanzador a {0:P0}: {1} px distintos.", scale, changed);
+                                if (!baseline) Check(changed == 0, "Ruido bajo el borde del lanzador");
+                            }
+                            form.Close();
+                            WaitFor(() => form.IsDisposed);
+                        }
+                    }
+                }
+                back.Close();
+            }
+        }
+    }
+
     static class LauncherDryRun
     {
         const BindingFlags Hidden = BindingFlags.Instance | BindingFlags.NonPublic;
@@ -4853,6 +5360,11 @@ namespace MacDock
             {
                 Application.EnableVisualStyles();
                 Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
+                if (Environment.GetEnvironmentVariable("MACDOCK_TEST_EN1") == "1")
+                {
+                    try { return En1DryRun.Run(output); }
+                    catch (Exception ex) { File.AppendAllText(output, ex.ToString()); return 1; }
+                }
                 string sa = Environment.GetEnvironmentVariable("MACDOCK_TEST_SA");
                 if (sa == "capturas" || sa == "ciclos" || sa == "ciclos-sb" || sa == "controles" || sa == "sb-validar" || sa == "aj1")
                 {
@@ -5002,18 +5514,6 @@ namespace MacDock
                 Check(LauncherActions.Open(first, true, info => admin = info) && admin.FileName == first &&
                     admin.UseShellExecute && admin.Verb == "runas", "Verbo y argumentos de administrador");
                 Check(!LauncherActions.Open(first, true, info => { throw new Win32Exception(1223); }), "Cancelación UAC");
-                foreach (LauncherPower action in Enum.GetValues(typeof(LauncherPower)))
-                {
-                    int prompts = 0, calls = 0;
-                    bool ran = LauncherActions.Power(action, label => { prompts++; return false; }, sent =>
-                    {
-                        Check(sent == action, "Acción de energía incorrecta");
-                        calls++;
-                    });
-                    Check(prompts == 1 && calls == 0 && !ran, "Confirmación de energía");
-                    Check(LauncherActions.Power(action, label => true, sent => Check(sent == action, "Acción confirmada")),
-                        "No se delegó la acción confirmada");
-                }
                 LauncherData.RecordNow(first);
                 LauncherData.RecordNow(second);
                 LauncherData.RecordNow(first);
@@ -5066,22 +5566,6 @@ namespace MacDock
                         Mouse(surface, "OnMouseWheel", MouseButtons.None, to, 120);
                         Check(WaitFor(() => !surface.TimerRunning), "El desplazamiento termina al volver arriba");
                         form.Height = height;
-                         var runPower = typeof(Launcher).GetMethod("RunPower", Hidden);
-                         var calls = new List<LauncherPower>();
-                         Action<LauncherPower> fakePower = calls.Add;
-                         runPower.Invoke(form, new object[] { LauncherPower.Lock, fakePower });
-                         Check(calls.Count == 0 && surface.MenuCount == 2, "Bloquear también pide confirmación");
-                         surface.Navigate(Keys.Escape, false);
-                         runPower.Invoke(form, new object[] { LauncherPower.Restart, fakePower });
-                         Check(calls.Count == 0 && surface.MenuCount == 2, "Confirmación propia de energía");
-                         surface.Navigate(Keys.Down, false);
-                         surface.Navigate(Keys.Enter, false);
-                         Check(calls.Count == 0, "Cancelar no ejecuta energía");
-                         runPower.Invoke(form, new object[] { LauncherPower.Restart, fakePower });
-                         surface.Navigate(Keys.Down, false);
-                         surface.Navigate(Keys.Down, false);
-                         surface.Navigate(Keys.Enter, false);
-                         Check(calls.SequenceEqual(new[] { LauncherPower.Restart }), "Confirmación usa el delegado");
                          surface.Cells.Single(cell => cell.Fixed && cell.Text == "…").Run();
                          surface.Navigate(Keys.Down, false);
                          surface.Navigate(Keys.Enter, false);
@@ -5144,7 +5628,7 @@ namespace MacDock
                         GlassScenarios(output, root, recentFolder, report, process);
                         return 0;
                     }
-                    report.WriteLine("L1a–L1d: catálogo, anclados, búsqueda, menú, energía simulada y geometría verificados.");
+                    report.WriteLine("L1a-L1d: catálogo, anclados, búsqueda, menú y geometría verificados.");
                     report.WriteLine("L2, catálogo de prueba: {0} duplicados y {1} entradas no ejecutables ocultas.", duplicates, hidden);
                     var opening = new List<double>();
                     bool glass = Environment.GetEnvironmentVariable("MACDOCK_TEST_GLASS") == "1";

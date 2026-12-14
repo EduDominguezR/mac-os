@@ -30,7 +30,29 @@ namespace MacDock
         static string Dir { get { return Program.DataDir; } }
         static string Exe { get { return Path.Combine(Dir, "MacDock.exe"); } }
         static string UninstallCommand { get { return "\"" + Exe + "\" --uninstall"; } }
-        static string StartupLink { get { return KnownLink(Environment.SpecialFolder.Startup, "MacDock.lnk"); } }
+        static string TestStartupFolder
+        {
+            get
+            {
+#if PERF_TEST
+                return Environment.GetEnvironmentVariable("MACDOCK_TEST_STARTUP_DIR");
+#else
+                return null;
+#endif
+            }
+        }
+        static bool TestStartup { get { return !string.IsNullOrEmpty(TestStartupFolder); } }
+        internal static bool CanManageStartup { get { return UserRegistration || TestStartup; } }
+        static string StartupFolder()
+        {
+            string over = TestStartupFolder;
+            if (!string.IsNullOrEmpty(over)) { Directory.CreateDirectory(over); return over; }
+            string path = Environment.GetFolderPath(Environment.SpecialFolder.Startup);
+            if (string.IsNullOrEmpty(path)) throw new IOException("No se encontró la carpeta Inicio de Windows.");
+            return path;
+        }
+        static string StartupLink { get { return Path.Combine(StartupFolder(), "MacDock.lnk"); } }
+        internal enum AutoStartState { Disabled, Enabled, Stale }
         internal static bool UserRegistration { get { return SamePath(Dir,
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), Title)); } }
 
@@ -50,7 +72,7 @@ namespace MacDock
                 SamePath(actual, target) && arguments == args;
         }
 
-        internal static void UpdateLink(string path, string target, string args, bool enabled)
+        internal static void UpdateLink(string path, string target, string args, bool enabled, bool replace = false)
         {
             if (OwnsLink(path, target, args))
             {
@@ -58,8 +80,20 @@ namespace MacDock
                 return;
             }
             if (!enabled) return;
-            if (File.Exists(path)) throw new IOException("Se conservó un acceso directo existente: " + path);
+            if (File.Exists(path))
+            {
+                if (!replace) throw new IOException("Se conservó un acceso directo existente: " + path);
+                DeleteLink(path);
+            }
             Shell.CreateLnkArgs(path, target, args);
+        }
+
+        static void DeleteLink(string path)
+        {
+            if (!File.Exists(path)) return;
+            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                throw new IOException("No se modificó un acceso directo que es un vínculo: " + path);
+            File.Delete(path);
         }
 
         static bool Registered()
@@ -85,22 +119,65 @@ namespace MacDock
                     k.DeleteValue(Title, false);
         }
 
-        internal static bool AutoStartEnabled()
+        internal static AutoStartState AutoStartStatus()
         {
-            if (!UserRegistration) return false;
-            var self = Application.ExecutablePath;
-            if (OwnsLink(StartupLink, self, "")) return true;
-            if (!SamePath(self, Exe)) return false;
+            if (!CanManageStartup) return AutoStartState.Disabled;
+            string link = StartupLink;
+            if (File.Exists(link))
+            {
+                string target, args;
+                if (!Shell.TryReadLnk(link, out target, out args)) return AutoStartState.Stale;
+                return SamePath(target, Application.ExecutablePath) && args.Length == 0
+                    ? AutoStartState.Enabled : AutoStartState.Stale;
+            }
+            if (!SamePath(Application.ExecutablePath, Exe)) return AutoStartState.Disabled;
             using (var k = Registry.CurrentUser.OpenSubKey(LegacyRunKey))
-                return k != null && SamePath(k.GetValue(Title) as string, "\"" + Exe + "\"");
+                return k != null && SamePath(k.GetValue(Title) as string, "\"" + Exe + "\"")
+                    ? AutoStartState.Enabled : AutoStartState.Disabled;
+        }
+
+        internal static string AutoStartTarget()
+        {
+            if (!CanManageStartup) return null;
+            string link = StartupLink;
+            if (!File.Exists(link)) return null;
+            string target, args;
+            return Shell.TryReadLnk(link, out target, out args) ? target : "?";
+        }
+
+        internal static bool AutoStartLinkExists()
+        {
+            return CanManageStartup && File.Exists(StartupLink);
+        }
+
+        static void RequireStartup()
+        {
+            if (!CanManageStartup)
+                throw new InvalidOperationException("«Iniciar con Windows» no está disponible con --datos: " +
+                    "esta copia usa una carpeta de datos aislada y no se modifica el Inicio real.");
         }
 
         internal static void SetAutoStart(bool enabled)
         {
-            if (!UserRegistration) throw new IOException("No se permite modificar Inicio con --datos.");
-            var target = Application.ExecutablePath;
-            UpdateLink(StartupLink, target, "", enabled);
-            if (SamePath(target, Exe)) RemoveLegacyRun();
+            RequireStartup();
+            if (!enabled) { RemoveAutoStart(); return; }
+            RepairAutoStart();
+        }
+
+        internal static void RepairAutoStart()
+        {
+            RequireStartup();
+            string link = StartupLink;
+            DeleteLink(link);
+            Shell.CreateLnkArgs(link, Application.ExecutablePath, "");
+            if (SamePath(Application.ExecutablePath, Exe)) RemoveLegacyRun();
+        }
+
+        internal static void RemoveAutoStart()
+        {
+            RequireStartup();
+            DeleteLink(StartupLink);
+            if (SamePath(Application.ExecutablePath, Exe)) RemoveLegacyRun();
         }
 
         public static void Install()
@@ -159,7 +236,7 @@ namespace MacDock
                     k.SetValue("EstimatedSize", (int)((new FileInfo(Exe).Length + 1023) / 1024), RegistryValueKind.DWord);
                 }
 
-                UpdateLink(StartupLink, Exe, "", autoStart);
+                UpdateLink(StartupLink, Exe, "", autoStart, true);
                 RemoveLegacyRun();
                 MenuLinks(true);
                 MessageBox.Show("MacDock está instalado. Ábrelo desde el menú Inicio.",
@@ -212,7 +289,7 @@ namespace MacDock
                 if (!Registered()) throw new IOException("No se encontró una instalación de MacDock para este usuario.");
                 bool iconsPending;
                 if (!RestoreSettings(out iconsPending)) return;
-                UpdateLink(StartupLink, Exe, "", false);
+                DeleteLink(StartupLink);
                 RemoveLegacyRun();
                 MenuLinks(false);
 
@@ -277,7 +354,7 @@ namespace MacDock
             if (MessageBox.Show(reason + "\n\nSe conservaron los respaldos y la opcion Desinstalar." +
                 "\n\nDesactivar el inicio automatico de MacDock y dejarlo cerrado para reintentar despues?",
                 Title, MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
-            UpdateLink(StartupLink, Exe, "", false);
+            DeleteLink(StartupLink);
             RemoveLegacyRun();
         }
     }

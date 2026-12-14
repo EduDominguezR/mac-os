@@ -53,13 +53,18 @@ namespace MacDock
         internal void CaptureGlass(Rectangle bounds, int intensity, int blur)
         {
             if (glass != null || bounds.Width < 2 || bounds.Height < 2) return;
+            // Nunca capturar fuera del escritorio virtual: BitBlt dejaria pixeles sin inicializar.
+            if (!SystemInformation.VirtualScreen.Contains(bounds)) return;
             Bitmap result = null;
             try
             {
                 using (var sharp = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format24bppRgb))
                 {
                     using (var g = Graphics.FromImage(sharp))
+                    {
+                        g.Clear(BackColor);
                         g.CopyFromScreen(bounds.Location, Point.Empty, bounds.Size);
+                    }
                     result = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format24bppRgb);
                     ControlCenter.BlurGlassInto(sharp, result, blur);
                     var area = new Rectangle(Point.Empty, result.Size);

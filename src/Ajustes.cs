@@ -62,6 +62,7 @@ namespace MacDock
         internal Func<int> Read;
         internal Action<int> Apply;
         internal string ButtonText, Note;
+        internal Func<string> NoteText;
         internal Func<bool> Available;
         internal bool OrderButtons, Slider, Status, Palette;
         internal int SliderMin, SliderMax = 100, SliderStep = 1;
@@ -809,7 +810,7 @@ namespace MacDock
                 int leftWidth = Math.Max(ScalePx(120), (int)(rows.Width * .64) - ScalePx(22));
                 int textHeight = TextRenderer.MeasureText(option.Title, body, new Size(leftWidth, int.MaxValue),
                     TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix).Height;
-                string note = option.Note;
+                string note = option.NoteText != null ? option.NoteText() : option.Note;
                 if (filtering) note = note == null ? option.Section : option.Section + "\n" + note;
                 int noteHeight = note == null ? 0 : TextRenderer.MeasureText(note, small, new Size(leftWidth, int.MaxValue),
                     TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix).Height;

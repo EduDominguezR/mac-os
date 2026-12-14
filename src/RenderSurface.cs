@@ -38,7 +38,8 @@ namespace MacDock
             {
                 if (!direct)
                 {
-                    image = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+                    // UpdateLayeredWindow con AC_SRC_ALPHA exige alfa premultiplicado.
+                    image = new Bitmap(width, height, PixelFormat.Format32bppPArgb);
                     return true;
                 }
                 dc = N.CreateCompatibleDC(IntPtr.Zero);
@@ -107,7 +108,7 @@ namespace MacDock
             BitmapData src = null, dst = null;
             try
             {
-                dst = image.LockBits(new Rectangle(0, 0, image.Width, image.Height), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+                dst = image.LockBits(new Rectangle(0, 0, image.Width, image.Height), ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);
                 src = column.LockBits(new Rectangle(0, 0, 1, height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
                 int ds = Math.Abs(dst.Stride), ss = Math.Abs(src.Stride);
                 var line = new byte[ss * height];

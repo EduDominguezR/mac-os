@@ -607,6 +607,7 @@ namespace MacDock
                 m.Items.Add(new ToolStripSeparator());
             }
             Item(m, "Suspender", SystemActions.Suspend);
+            ((ToolStripMenuItem)m.Items[m.Items.Count - 1]).Enabled = PowerActions.CanSuspend();
             Item(m, "Reiniciar...", SystemActions.Restart);
             Item(m, "Apagar...", SystemActions.Shutdown);
             m.Items.Add(new ToolStripSeparator());

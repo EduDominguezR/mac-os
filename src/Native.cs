@@ -385,7 +385,13 @@ namespace MacDock
 
         internal static bool TryReadLnk(string lnk, out string target, out string args)
         {
-            target = ""; args = "";
+            string working;
+            return TryReadLnk(lnk, out target, out args, out working);
+        }
+
+        internal static bool TryReadLnk(string lnk, out string target, out string args, out string working)
+        {
+            target = ""; args = ""; working = "";
             IShellLinkW link = null;
             try
             {
@@ -394,30 +400,37 @@ namespace MacDock
                 var sb = new StringBuilder(1024);
                 link.GetPath(sb, sb.Capacity, IntPtr.Zero, 0); target = Environment.ExpandEnvironmentVariables(sb.ToString());
                 sb.Length = 0; link.GetArguments(sb, sb.Capacity); args = sb.ToString();
+                sb.Length = 0; link.GetWorkingDirectory(sb, sb.Capacity); working = Environment.ExpandEnvironmentVariables(sb.ToString());
                 return true;
             }
             catch { return false; }
-            finally { if (link != null) Marshal.ReleaseComObject(link); }
+            finally { if (link != null) Marshal.FinalReleaseComObject(link); }
         }
 
         public static void CreateLnk(string lnk, string target)
         {
             var link = (IShellLinkW)new CShellLink();
-            link.SetPath(target);
-            link.SetWorkingDirectory(System.IO.Path.GetDirectoryName(target));
-            ((IPersistFile)link).Save(lnk, true);
-            Marshal.ReleaseComObject(link);
+            try
+            {
+                link.SetPath(target);
+                link.SetWorkingDirectory(System.IO.Path.GetDirectoryName(target));
+                ((IPersistFile)link).Save(lnk, true);
+            }
+            finally { Marshal.FinalReleaseComObject(link); }
         }
 
         public static void CreateLnkArgs(string lnk, string target, string args)
         {
             var link = (IShellLinkW)new CShellLink();
-            link.SetPath(target);
-            link.SetArguments(args);
-            link.SetIconLocation(target, 0);
-            link.SetWorkingDirectory(System.IO.Path.GetDirectoryName(target));
-            ((IPersistFile)link).Save(lnk, true);
-            Marshal.ReleaseComObject(link);
+            try
+            {
+                link.SetPath(target);
+                link.SetArguments(args);
+                link.SetIconLocation(target, 0);
+                link.SetWorkingDirectory(System.IO.Path.GetDirectoryName(target));
+                ((IPersistFile)link).Save(lnk, true);
+            }
+            finally { Marshal.FinalReleaseComObject(link); }
         }
 
         public static Bitmap GetIcon(string path, int px, int flags = 4)

@@ -2220,11 +2220,41 @@ namespace MacDock
                 cfg.MenuSistemaCompacto = v; if (bar != null) bar.CompactSystemMenu = v;
             });
             options.Add(new DockSetting { Key = "AutoStart", Title = "Iniciar MacDock con Windows", Section = "General",
-                Available = () => Setup.UserRegistration,
-                Note = "Crea un acceso directo de Inicio para esta copia. Si la mueves, desactiva la opción antes y vuelve a activarla después.",
-                Read = () => Setup.AutoStartEnabled() ? 1 : 0, Apply = v =>
+                NoteText = () =>
+                {
+                    if (!Setup.CanManageStartup)
+                        return "No disponible con --datos: esta copia no modifica el Inicio real.";
+                    var state = Setup.AutoStartStatus();
+                    if (state == Setup.AutoStartState.Stale)
+                    {
+                        string target = Setup.AutoStartTarget();
+                        return "Ruta distinta: el acceso directo apunta a " +
+                            (string.IsNullOrEmpty(target) ? "una ruta desconocida" : target) +
+                            ". Usa Reparar para apuntarlo a esta copia o Quitar para eliminarlo.";
+                    }
+                    if (state == Setup.AutoStartState.Enabled)
+                        return "Activo: Windows abre esta copia al iniciar sesión mediante un acceso directo en Inicio.";
+                    return "Desactivado por defecto. Crea un acceso directo en Inicio para esta copia (sin clave Run ni tareas programadas).";
+                },
+                Read = () => Setup.AutoStartStatus() == Setup.AutoStartState.Enabled ? 1 : 0, Apply = v =>
                 {
                     try { Setup.SetAutoStart(v != 0); }
+                    catch (Exception ex) { MessageBox.Show(ex.Message, "MacDock"); }
+                } });
+            options.Add(new DockSetting { Key = "AutoStartRepair", Title = "Reparar el acceso directo de Inicio", Section = "General",
+                ButtonText = "Reparar", Available = () => Setup.AutoStartStatus() == Setup.AutoStartState.Stale,
+                Note = "Solo aparece si MacDock.lnk apunta a otra ruta. Lo reescribe hacia esta copia.",
+                Apply = _ =>
+                {
+                    try { Setup.RepairAutoStart(); }
+                    catch (Exception ex) { MessageBox.Show(ex.Message, "MacDock"); }
+                } });
+            options.Add(new DockSetting { Key = "AutoStartRemove", Title = "Quitar el acceso directo de Inicio", Section = "General",
+                ButtonText = "Quitar", Available = Setup.AutoStartLinkExists,
+                Note = "Elimina solo MacDock.lnk de la carpeta Inicio; no toca otros accesos directos.",
+                Apply = _ =>
+                {
+                    try { Setup.RemoveAutoStart(); }
                     catch (Exception ex) { MessageBox.Show(ex.Message, "MacDock"); }
                 } });
             options.Add(new DockSetting { Key = "LegacyShellIcons", Title = "Restaurar iconos antiguos de Explorer", Section = "Sistema",
@@ -2824,6 +2854,7 @@ namespace MacDock
             Finder.SetDefaultHidden(cfg.FinderHidden);
             ControlCenter.Diag = () => cfg.Diagnostico;
             PowerActions.Diag = () => cfg.Diagnostico;
+            PowerActions.Light = () => light;
             appBarMsg = N.RegisterWindowMessage("MacDockAppBarMsg");
             taskbarCreatedMsg = N.RegisterWindowMessage("TaskbarCreated");
             sfCenter = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };

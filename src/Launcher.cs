@@ -467,32 +467,15 @@ namespace MacDock
             catch (Win32Exception ex) { if (elevated && ex.NativeErrorCode == 1223) return false; throw; }
         }
 
-        internal static bool Power(LauncherPower action, Func<string, bool> confirm, Action<LauncherPower> execute)
-        {
-            string label;
-            switch (action)
-            {
-                case LauncherPower.Lock: label = "bloquear"; break;
-                case LauncherPower.Suspend: label = "suspender"; break;
-                case LauncherPower.Logoff: label = "cerrar sesión"; break;
-                case LauncherPower.Restart: label = "reiniciar"; break;
-                case LauncherPower.Shutdown: label = "apagar"; break;
-                default: return false;
-            }
-            if (label != null && !confirm(label)) return false;
-            execute(action);
-            return true;
-        }
-
-        internal static void ExecutePower(LauncherPower action)
+        internal static void RequestPower(LauncherPower action, Action close)
         {
             switch (action)
             {
-                case LauncherPower.Lock: PowerActions.Lock(); break;
-                case LauncherPower.Suspend: PowerActions.Suspend(); break;
-                case LauncherPower.Logoff: PowerActions.Logoff(); break;
-                case LauncherPower.Restart: PowerActions.Restart(); break;
-                case LauncherPower.Shutdown: PowerActions.Shutdown(); break;
+                case LauncherPower.Lock: PowerActions.Request(PowerKind.Lock, close); break;
+                case LauncherPower.Suspend: PowerActions.Request(PowerKind.Suspend, close); break;
+                case LauncherPower.Logoff: PowerActions.Request(PowerKind.Logoff, close); break;
+                case LauncherPower.Restart: PowerActions.Request(PowerKind.Restart, close); break;
+                case LauncherPower.Shutdown: PowerActions.Request(PowerKind.Shutdown, close); break;
             }
         }
 
@@ -753,9 +736,19 @@ namespace MacDock
             if (ClientSize.Width < 4 || ClientSize.Height < 4) return;
             float radius = Math.Min(28 * panelScale, Math.Min(ClientSize.Width, ClientSize.Height) / 2f - 1);
             Ui.RoundPath(panelOutline, ClientRectangle, radius);
+            var previous = Region;
             Region = new Region(panelOutline);
+            if (previous != null && !ReferenceEquals(previous, Region)) previous.Dispose();
             Ui.RoundPath(panelOutline, new RectangleF(1, 1, ClientSize.Width - 2, ClientSize.Height - 2), radius);
             Invalidate();
+        }
+
+        protected override void OnClientSizeChanged(EventArgs e)
+        {
+            base.OnClientSizeChanged(e);
+            // Un cambio de tamano (DPI, DPI al mover entre monitores) deja la Region vieja si no se
+            // recalcula: el area nueva quedaria fuera del recorte redondeado.
+            if (panelOutline != null) UpdateOutline();
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -1190,23 +1183,18 @@ namespace MacDock
 
         void ShowPower(Point anchor)
         {
-            surface.ShowMenu(anchor,
-                LauncherSurface.Command("Suspender", () => RunPower(LauncherPower.Suspend)),
-                LauncherSurface.Command("Reiniciar…", () => RunPower(LauncherPower.Restart)),
-                LauncherSurface.Command("Apagar…", () => RunPower(LauncherPower.Shutdown)),
-                LauncherSurface.Command("Cerrar sesión…", () => RunPower(LauncherPower.Logoff)));
+            var items = new List<LauncherSurface.Cell>();
+            if (PowerActions.CanSuspend())
+                items.Add(LauncherSurface.Command("Suspender", () => RunPower(LauncherPower.Suspend)));
+            items.Add(LauncherSurface.Command("Reiniciar…", () => RunPower(LauncherPower.Restart)));
+            items.Add(LauncherSurface.Command("Apagar…", () => RunPower(LauncherPower.Shutdown)));
+            items.Add(LauncherSurface.Command("Cerrar sesión…", () => RunPower(LauncherPower.Logoff)));
+            surface.ShowMenu(anchor, items.ToArray());
         }
 
-        void RunPower(LauncherPower action, Action<LauncherPower> execute = null)
+        void RunPower(LauncherPower action)
         {
-            Action<LauncherPower> run = execute ?? (choice => { CloseNow(false); LauncherActions.ExecutePower(choice); });
-            LauncherActions.Power(action, label =>
-            {
-                surface.ShowMenu(new Point(surface.Width - surface.Px(290), surface.Height - surface.Px(118)),
-                    LauncherSurface.Command("Cancelar", () => { }),
-                    LauncherSurface.Command("Confirmar: " + label, () => run(action)));
-                return false;
-            }, run);
+            LauncherActions.RequestPower(action, () => CloseNow(false));
         }
 
         int PinIndex(string path) { return pins.FindIndex(value => string.Equals(path, value, StringComparison.OrdinalIgnoreCase)); }
