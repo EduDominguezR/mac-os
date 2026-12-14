@@ -44,6 +44,7 @@ namespace MacDock
         public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
         [DllImport("user32.dll")] public static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdcDst, ref POINT pptDst, ref SIZE psize, IntPtr hdcSrc, ref POINT pprSrc, int crKey, ref BLENDFUNCTION pblend, int dwFlags);
+        [DllImport("gdi32.dll")] public static extern IntPtr CreateDIBSection(IntPtr dc, ref BITMAPINFOHEADER info, uint usage, out IntPtr bits, IntPtr section, uint offset);
         [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr hWnd);
         [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
         [DllImport("gdi32.dll")] public static extern IntPtr CreateCompatibleDC(IntPtr hDC);
@@ -155,7 +156,6 @@ namespace MacDock
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern int SHEmptyRecycleBin(IntPtr hwnd, string root, int flags);
         [DllImport("shell32.dll")] public static extern int SHGetKnownFolderPath(ref Guid id, int flags, IntPtr token, out IntPtr path);
         [DllImport("ole32.dll")] public static extern void CoTaskMemFree(IntPtr p);
-        [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SystemParametersInfoW")] public static extern bool SpiStr(int a, int u, string p, int f);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessageTimeout(IntPtr h, int msg, IntPtr w, string l, int flags, int timeout, out IntPtr res);
         public static void BroadcastSetting(string what) { IntPtr r; SendMessageTimeout(new IntPtr(0xffff), 0x1A, IntPtr.Zero, what, 2, 2000, out r); }
 
@@ -380,17 +380,24 @@ namespace MacDock
 
         public static void ReadLnk(string lnk, out string target, out string args)
         {
+            TryReadLnk(lnk, out target, out args);
+        }
+
+        internal static bool TryReadLnk(string lnk, out string target, out string args)
+        {
             target = ""; args = "";
+            IShellLinkW link = null;
             try
             {
-                var link = (IShellLinkW)new CShellLink();
+                link = (IShellLinkW)new CShellLink();
                 ((IPersistFile)link).Load(lnk, 0);
                 var sb = new StringBuilder(1024);
                 link.GetPath(sb, sb.Capacity, IntPtr.Zero, 0); target = Environment.ExpandEnvironmentVariables(sb.ToString());
                 sb.Length = 0; link.GetArguments(sb, sb.Capacity); args = sb.ToString();
-                Marshal.ReleaseComObject(link);
+                return true;
             }
-            catch { }
+            catch { return false; }
+            finally { if (link != null) Marshal.ReleaseComObject(link); }
         }
 
         public static void CreateLnk(string lnk, string target)

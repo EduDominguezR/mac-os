@@ -37,6 +37,11 @@ namespace MacDock
         }
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)] static extern bool ShellExecuteEx(ref SHELLEXECUTEINFO info);
 
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct OPENASINFO { public string File, Class; public uint Flags; }
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        static extern int SHOpenWithDialog(IntPtr owner, ref OPENASINFO info);
+
         const int FO_MOVE = 1, FO_COPY = 2, FO_DELETE = 3, FO_RENAME = 4;
         const short FOF_ALLOWUNDO = 0x40, FOF_NOCONFIRMATION = 0x10, FOF_RENAMEONCOLLISION = 0x8, FOF_NOCONFIRMMKDIR = 0x200;
 
@@ -105,7 +110,12 @@ namespace MacDock
 
         public static void OpenWith(string path)
         {
-            try { Process.Start("rundll32.exe", "shell32.dll,OpenAs_RunDLL " + path); } catch (Exception ex) { Program.Log(ex); }
+            try
+            {
+                var info = new OPENASINFO { File = path, Flags = 5 };
+                SHOpenWithDialog(IntPtr.Zero, ref info);
+            }
+            catch (Exception ex) { Program.Log(ex); }
         }
 
         public static void Properties(string path)

@@ -62,14 +62,14 @@ namespace MacDock
         QuickLook(string path, bool lightTheme)
         {
             file = path; light = lightTheme;
-            bg = light ? Color.FromArgb(246, 246, 248) : Color.FromArgb(30, 30, 34);
-            fg = light ? Color.FromArgb(28, 28, 30) : Color.FromArgb(236, 236, 240);
-            sub = light ? Color.FromArgb(110, 110, 118) : Color.FromArgb(150, 150, 160);
+            bg = light ? Ui.Window(true) : Color.FromArgb(30, 30, 34);
+            fg = Ui.Text(light);
+            sub = light ? Color.FromArgb(110, 110, 118) : Ui.Secondary(false);
             Text = Path.GetFileName(path.TrimEnd('\\'));
             BackColor = bg; ForeColor = fg;
             KeyPreview = true; TopMost = true; ShowInTaskbar = false; FormBorderStyle = FormBorderStyle.None; Padding = new Padding(2);
             StartPosition = FormStartPosition.Manual;
-            var wa = Screen.PrimaryScreen.WorkingArea;
+            var wa = Screen.FromPoint(Cursor.Position).WorkingArea;
             int w = (int)(wa.Width * 0.62), h = (int)(wa.Height * 0.78);
             Bounds = new Rectangle(wa.Left + (wa.Width - w) / 2, wa.Top + (wa.Height - h) / 2, w, h);
             Font = new Font(UiFont.Reg, 9.75f);

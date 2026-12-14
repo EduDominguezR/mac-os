@@ -1,9 +1,8 @@
-﻿MacDock 2.0 - Windows con aspecto de Mac, mas bateria y sin gastar RAM
-======================================================================
-Para Windows 10/11 de 64 bits. No necesita administrador ni instalar nada extra.
-Todo es reversible: el desinstalador deja la PC exactamente como estaba.
+﻿MacDock para Windows 10/11 de 64 bits
+====================================
+El uso normal no necesita administrador ni herramientas adicionales.
 
-QUE INCLUYE ESTE INSTALADOR (un solo programa, ~16-20 MB de RAM en reposo)
+QUE INCLUYE ESTE INSTALADOR
 --------------------------------------------------------------------------
 1. DOCK ESTILO MAC (siempre se instala)
    - Tus apps fijadas con iconos reales, efecto lupa, puntito en las abiertas.
@@ -11,51 +10,49 @@ QUE INCLUYE ESTE INSTALADOR (un solo programa, ~16-20 MB de RAM en reposo)
    - Pilas: carpeta azul = Escritorio (por tipo), Descargas (por fecha). Escribe para buscar.
      Arrastra cualquier archivo de la pila a una carpeta, al navegador, WhatsApp, correo...
    - Clic derecho: ventanas abiertas, quitar/mantener, opciones, apagar Docker y WSL.
-   - Clic derecho > Opciones del dock > Animaciones de ventanas > Vista previa al pasar el raton: solo aparece sobre apps en ejecucion.
+   - Clic derecho en el dock > Ajustes de MacDock > Animaciones > Vista previa al pasar el raton: solo aparece sobre apps en ejecucion.
 
-2. BARRA SUPERIOR ESTILO MAC (opcion 21 del menu de ajustes)
+2. BARRA SUPERIOR ESTILO MAC
    - Logo: Inicio, Configuracion, Administrador de tareas, Suspender, Reiniciar, Apagar.
    - Nombre de la app: minimizar, maximizar, cerrar.
    - ^ : iconos de la bandeja (Surfshark, Drive, antivirus...).
    - Luna/sol: modo oscuro o claro.  Wi-Fi, volumen, bateria: panel rapido.
    - Fecha y hora: notificaciones y calendario.
 
-3. FUENTE INTER (se instala sola, licencia libre SIL OFL, ver Inter-licencia-OFL.txt)
+3. FUENTE INTER (licencia SIL OFL incluida)
+   Si ya tienes Inter, MacDock la aprovecha. Si no, usa Segoe UI.
+   El instalador no registra fuentes ni toca fuentes existentes.
 
-4. MENU "AJUSTES DE WINDOWS" (Menu Inicio > "Ajustes de Windows (bateria y mas)")
-   Al terminar de instalar te pregunta si abrirlo. Elige por numero o:
-     A = bateria y velocidad recomendadas
-     M = todo el aspecto Mac
-     R = deshacer todo lo del menu
-   Bateria:    1 pantalla 60 Hz con bateria   2 sin Turbo con bateria
-               3 hibernar al cerrar la tapa   4 apps con grafica Intel
-               5 programas de inicio          11 App Nap (apps sin usar en eficiencia)
-               12 sin apps en 2do plano       13 Game Bar sin grabar
-               30 ahorro de energia desde 40% 31 pantalla se apaga a 3 min, duerme a 15
-   Velocidad:  14 arranque sin espera         15 menus instantaneos
-   Uso diario: 6 clic derecho completo        7 ver extensiones   8 Win+V
-               9 sin animaciones              16 esquinas activas
-   Aspecto:    17 acento azul   18 cursor negro   19 sin sonidos   20 fondo aurora
-               21 barra superior   22 letras suaves   23 bloqueo con aurora
-               24 cursor grande   25 Inicio limpio   26 Explorador tipo Finder
-               27 claro/oscuro automatico   28 fondo dinamico   29 notificaciones tranquilas
-   Privacidad: 10 sin publicidad ni sugerencias
+4. AJUSTES DE MACDOCK > WINDOWS Y ENERGIA
+   Permite leer, cambiar y restaurar los ajustes de energia del plan activo,
+   por separado con bateria y corriente. Tambien permite mostrar extensiones
+   en Explorer. Los accesos oficiales a Configuracion no cambian valores por si solos.
+   El menu de ajustes por scripts ya no se distribuye.
 
 INSTALAR
-  1. Copia esta carpeta a la PC y haz doble clic en "Instalar MacDock.exe".
-  2. Si aparece "Windows protegio su PC": "Mas informacion" > "Ejecutar de todas formas"
-     (sale porque el programa no tiene firma digital comercial).
-  3. Al final abre los Ajustes y pon A, luego M.
+  1. Extrae el ZIP completo y cierra MacDock si está abierto.
+  2. Ejecuta "Instalar MacDock.exe". No requiere administrador ni cambia
+     los ajustes de Windows. Iniciar con Windows es opcional y viene desactivado.
+  3. Abre MacDock desde el menú Inicio. Si no quieres instalar, usa el ZIP portable.
+  4. Los ejecutables no están firmados. Si Defender detecta algo, detente.
+     No restaures el archivo ni añadas exclusiones.
 
-DESINSTALAR (deja Windows como estaba: barra, tema, ajustes, fuente)
+DESINSTALAR
   - "Desinstalar MacDock.exe", o Menu Inicio > "Desinstalar MacDock",
-    o Configuracion > Aplicaciones > Aplicaciones instaladas > MacDock.
+     o Configuracion > Aplicaciones > Aplicaciones instaladas > MacDock.
+  - Si no se puede restaurar un dato, se informa del error y se guardan los respaldos.
+    No se importan automaticamente favoritos ni respaldos completos de vistas de Explorer.
+    Para recuperar iconos antiguos de Carpetas azules, usa el botón específico
+    de Ajustes > Sistema antes de desinstalar. Solo esa acción pide permiso.
+  - Para retirar también el binario, usa "Desinstalar MacDock.exe" del ZIP.
+    El desinstalador abierto desde la propia instalación no se borra a sí mismo.
+    Tus archivos de configuración y respaldos se conservan.
 
 TIPS
   - Historial de copiados: Windows+V (activalo una vez en Configuracion > Portapapeles).
   - Menu de clic derecho completo: Shift + clic derecho.
   - Configuracion fina del dock: %LOCALAPPDATA%\MacDock\config.ini
-  - Los fondos de pantalla estan en Imagenes\MacDock (se borran al desinstalar).
+  - Se conservan las imagenes de Imagenes\MacDock.
 
 LAPTOPS HP VICTUS: LIMITAR LA CARGA (cuida la bateria a largo plazo)
   No se puede hacer desde Windows sin herramientas de HP. Se hace en la BIOS:
@@ -68,16 +65,24 @@ LAPTOPS HP VICTUS: LIMITAR LA CARGA (cuida la bateria a largo plazo)
 NUEVO EN 3.0
   - SPOTLIGHT: Alt + Espacio (apps, archivos, ajustes, calculadora).
   - QUICK LOOK: Espacio sobre un archivo (Finder, pilas y Explorador).
+  - MÚSICA EN LA ISLA: en Ajustes > Isla dinámica, "Mostrar música en la isla"
+    conserva tu preferencia. Con Spotify en pausa, música y letras añadieron
+    7,7 MiB de memoria privada y 0,015 puntos de CPU en este equipo. Apaga
+    ambas opciones para evitar que la isla cargue el componente multimedia.
+  - TECLA WINDOWS: en Ajustes > Lanzador, "Reemplazar el menú Inicio con el
+    lanzador" permite abrir o cerrar el lanzador al tocar solo esa tecla.
+    Está apagado por defecto y no cambia los atajos Win+tecla. Usa un hook
+    de teclado; puede avisar a algunos antivirus. Si Defender lo bloquea,
+    no restaures el archivo ni añadas exclusiones.
   - FINDER: el icono del Explorador en el dock (o Menu Inicio > Finder).
   - Soltar archivos en el dock: Papelera = borrar, app = abrir con ella, Descargas/Escritorio = mover.
   - Pilas: clic en una carpeta entra en ella; Retroceso vuelve.
   - Descargas: rebote y numerito con cada descarga nueva.
-  - Ajustes 32 (Explorador con iconos grandes) y 33 (carpetas azules, pide administrador).
 
 
 NUEVO EN 3.1
   - BOTONES DE MAC: rojo/amarillo/verde sobre la ventana activa de cualquier app (cerrar/minimizar/maximizar).
-    Finder y Vista rapida los tienen a la izquierda, como en Mac. Se apaga en clic derecho > Opciones del dock.
+    Finder y Vista rapida tienen los controles de ventana a la izquierda, como en Mac.
   - Las apps tipo Chrome ya no quedan debajo de la barra superior.
 
 
@@ -98,4 +103,3 @@ AGREGAR APPS AL DOCK
   - O fijala en la barra de tareas de Windows: aparece sola en el dock.
   - O clic derecho en una app abierta del dock > Mantener en el dock.
   - Para quitar: clic derecho en el icono > Quitar del dock.
-

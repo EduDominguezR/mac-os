@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.IO;
 using System.Linq;
@@ -12,10 +13,74 @@ using System.Windows.Forms;
 
 namespace MacDock
 {
+    static class ShellStaWorker
+    {
+        static readonly Queue<Action> pending = new Queue<Action>();
+        static Thread worker;
+        static bool retiring, restartQueued;
+
+        internal static void Enqueue(Action job)
+        {
+            lock (pending)
+            {
+                pending.Enqueue(job);
+                if (worker == null || !worker.IsAlive) Start();
+                else if (!retiring) Monitor.Pulse(pending);
+                else if (!restartQueued)
+                {
+                    restartQueued = true;
+                    var previous = worker;
+                    ThreadPool.QueueUserWorkItem(_ =>
+                    {
+                        previous.Join();
+                        lock (pending)
+                            if (worker == previous && pending.Count != 0) Start();
+                    });
+                }
+            }
+        }
+
+        static void Start()
+        {
+            retiring = restartQueued = false;
+            worker = new Thread(Run) { IsBackground = true, Name = "MacDock-Shell-STA" };
+            worker.SetApartmentState(ApartmentState.STA);
+            worker.Start();
+        }
+
+        static void Run()
+        {
+            while (true)
+            {
+                Action job;
+                lock (pending)
+                {
+                    if (pending.Count == 0) Monitor.Wait(pending, 10000);
+                    if (pending.Count == 0) { retiring = true; return; }
+                    job = pending.Dequeue();
+                }
+                try { job(); }
+                catch (Exception ex) { Program.Log(ex); }
+            }
+        }
+    }
+
     // Pila "Escritorio" estilo Mac: muestra lo que hay en el escritorio agrupado por tipo, sin mover nada.
     class StackPopup : Form
     {
-        class Entry { public string Path, Name; public bool Dir; public string Group; public RectangleF Rect; }
+        class Entry { public string Path, Name; public long Stamp; public bool Dir; public string Group; public RectangleF Rect; }
+
+        sealed class Thumbnail
+        {
+            internal string Path;
+            internal long Stamp;
+            internal int Size;
+            internal Bitmap Image;
+            internal MemoryStream Encoded;
+
+            internal void DropImage() { if (Image != null) { Image.Dispose(); Image = null; } }
+            internal void DropEncoded() { if (Encoded != null) { Encoded.Dispose(); Encoded = null; } }
+        }
 
         static readonly string[][] Groups = {
             new[] { "Carpetas" },
@@ -28,16 +93,25 @@ namespace MacDock
             new[] { "Otros" },
         };
 
-        // cache de iconos compartida entre aperturas (se refresca si el archivo cambia)
-        static readonly Dictionary<string, Bitmap> Icons = new Dictionary<string, Bitmap>(StringComparer.OrdinalIgnoreCase);
+        const int SharedIconLimit = 256;
+        const int SharedIconBytes = 2 * 1024 * 1024;
         static readonly object IconLock = new object();
+        static readonly LinkedList<Thumbnail> IconAge = new LinkedList<Thumbnail>();
+        static readonly Dictionary<string, LinkedListNode<Thumbnail>> SharedIcons =
+            new Dictionary<string, LinkedListNode<Thumbnail>>(StringComparer.OrdinalIgnoreCase);
+        static int iconGeneration, sharedBytes;
+        readonly Dictionary<string, Thumbnail> Icons = new Dictionary<string, Thumbnail>(StringComparer.OrdinalIgnoreCase);
+        readonly int cacheGeneration;
 
         List<Entry> entries = new List<Entry>();
         float s; bool light;
         float scroll = 0, contentH = 0;
         int hover = -1;
         string filter = "";
-        Thread loader; volatile bool closing;
+        volatile int loadVersion;
+        volatile bool closing;
+        readonly Rectangle area;
+        readonly Point anchor;
         RectangleF openBtn;
 
         [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int val, int size);
@@ -53,7 +127,9 @@ namespace MacDock
         // Pila generica: carpetas a mostrar y si se agrupa por fecha (Descargas) o por tipo
         public StackPopup(float scale, bool lightTheme, Point anchorBottomCenter, Rectangle screen, string title, string[] dirs, bool groupByDate)
         {
+            lock (IconLock) cacheGeneration = iconGeneration;
             s = scale; light = lightTheme; stackTitle = title; folders = dirs; byDate = groupByDate;
+            area = screen; anchor = anchorBottomCenter;
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false; TopMost = true; KeyPreview = true;
             StartPosition = FormStartPosition.Manual;
@@ -61,16 +137,16 @@ namespace MacDock
             BackColor = light ? Color.FromArgb(246, 246, 248) : Color.FromArgb(32, 32, 36);
             Text = title;
 
-            LoadEntries();
             int cols = 6;
             int w = (int)(Pad * 2 + CellW * cols);
             Arrange(w);
-            int h = (int)Math.Min(screen.Height * 0.72f, HeaderH + contentH + Pad);
-            h = Math.Max(h, (int)(160 * s));
+            int h = StackHeight();
             int x = Math.Max(screen.Left + 8, Math.Min(screen.Right - w - 8, anchorBottomCenter.X - w / 2));
             int y = Math.Max(screen.Top + 8, anchorBottomCenter.Y - h);
             Bounds = new Rectangle(x, y, w, h);
         }
+
+        int StackHeight() { return Math.Max((int)(160 * s), (int)Math.Min(area.Height * 0.72f, HeaderH + contentH + Pad)); }
 
         float Pad { get { return 14 * s; } }
         float CellW { get { return 96 * s; } }
@@ -91,8 +167,9 @@ namespace MacDock
             get { var cp = base.CreateParams; cp.ExStyle |= 0x80; cp.ClassStyle |= 0x20000; return cp; }
         }
 
-        void LoadEntries()
+        static List<Entry> LoadEntries(string[] folders, bool byDate, Func<bool> cancelled)
         {
+            var entries = new List<Entry>();
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var times = new Dictionary<string, DateTime>();
             foreach (var d in folders)
@@ -102,6 +179,7 @@ namespace MacDock
                 try { items = Directory.EnumerateFileSystemEntries(d); } catch { continue; }
                 foreach (var p in items)
                 {
+                    if (cancelled()) return entries;
                     try
                     {
                         var attr = File.GetAttributes(p);
@@ -115,7 +193,8 @@ namespace MacDock
                         DateTime t = DateTime.MinValue;
                         if (byDate) { try { t = dir ? Directory.GetCreationTime(p) : File.GetCreationTime(p); var w = File.GetLastWriteTime(p); if (w > t) t = w; } catch { } }
                         times[p] = t;
-                        entries.Add(new Entry { Path = p, Name = shown, Dir = dir, Group = byDate ? DateGroupOf(t) : GroupOf(p, dir) });
+                        entries.Add(new Entry { Path = p, Name = shown, Dir = dir, Stamp = SafeTime(p),
+                            Group = byDate ? DateGroupOf(t) : GroupOf(p, dir) });
                     }
                     catch { }
                 }
@@ -126,6 +205,7 @@ namespace MacDock
             else
                 entries = entries.OrderBy(e => Array.FindIndex(Groups, g => g[0] == e.Group))
                                  .ThenBy(e => e.Name, StringComparer.CurrentCultureIgnoreCase).ToList();
+            return entries;
         }
 
         static string DateGroupOf(DateTime t)
@@ -152,10 +232,13 @@ namespace MacDock
             return entries.Where(e => e.Name.IndexOf(filter, StringComparison.CurrentCultureIgnoreCase) >= 0);
         }
 
+        readonly Dictionary<string, int> groupCounts = new Dictionary<string, int>();
+
         void Arrange(int width)
         {
             int cols = Math.Max(1, (int)((width - Pad * 2) / CellW));
             float y = 0; string group = null; int col = 0;
+            groupCounts.Clear();
             foreach (var e in entries) e.Rect = RectangleF.Empty;
             foreach (var e in VisibleEntries())
             {
@@ -165,6 +248,9 @@ namespace MacDock
                     group = e.Group; col = 0; y += GroupH;
                 }
                 else if (col == cols) { col = 0; y += CellH; }
+                int count;
+                groupCounts.TryGetValue(e.Group, out count);
+                groupCounts[e.Group] = count + 1;
                 e.Rect = new RectangleF(Pad + col * CellW, y, CellW, CellH);
                 col++;
             }
@@ -175,33 +261,135 @@ namespace MacDock
         {
             base.OnShown(e);
             Activate();
-            StartLoader();
+            StartLoader(true);
         }
 
-        void StartLoader()
+        void StartLoader(bool opening)
         {
-            var list = entries.Select(x => x.Path).ToList();
+            int version = ++loadVersion;
+            ReturnIcons();
+            var dirs = folders;
+            bool date = byDate;
+            Func<bool> cancelled = () => closing || version != loadVersion;
             int px = (int)Math.Ceiling(IconSz) <= 64 ? 64 : 96;
-            loader = new Thread(() =>
+            ThreadPool.QueueUserWorkItem(_ =>
             {
-                foreach (var p in list)
+                try
                 {
-                    if (closing) return;
-                    string key = p + "|" + SafeTime(p);
-                    lock (IconLock) { if (Icons.ContainsKey(key)) continue; }
-                    string ext = Path.GetExtension(p).ToLowerInvariant();
-                    bool thumb = ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".gif" || ext == ".bmp" || ext == ".mp4" || ext == ".mov";
-                    var bmp = Shell.GetIcon(p, px, thumb ? 0 : 4);
-                    lock (IconLock) { Icons[key] = bmp; }
-                    if (!closing) try { BeginInvoke(new Action(Invalidate)); } catch { }
+                    var list = LoadEntries(dirs, date, cancelled);
+                    PostResult(cancelled, () =>
+                    {
+                        entries = list;
+                        Arrange(Width);
+                        if (opening)
+                        {
+                            int height = StackHeight();
+                            SetBounds(Left, Math.Max(area.Top + 8, anchor.Y - height), Width, height);
+                        }
+                        Invalidate();
+                    });
+                    if (!cancelled()) ShellStaWorker.Enqueue(() => LoadIcons(list, px, cancelled));
                 }
+                catch (Exception ex) { Program.Log(ex); }
             });
-            loader.IsBackground = true;
-            loader.SetApartmentState(ApartmentState.STA);
-            loader.Start();
         }
 
-        static string SafeTime(string p) { try { return File.GetLastWriteTimeUtc(p).Ticks.ToString(); } catch { return ""; } }
+        void LoadIcons(List<Entry> list, int px, Func<bool> cancelled)
+        {
+            foreach (var entry in list)
+            {
+                Thumbnail icon;
+                lock (IconLock)
+                {
+                    if (cancelled()) return;
+                    if (Icons.ContainsKey(entry.Path)) continue;
+                    icon = cacheGeneration == iconGeneration ? TakeCachedIcon(entry.Path) : null;
+                }
+                if (icon != null)
+                {
+                    if (entry.Stamp >= 0 && icon.Stamp == entry.Stamp && icon.Size == px)
+                    {
+                        try { icon.Encoded.Position = 0; icon.Image = (Bitmap)Image.FromStream(icon.Encoded); }
+                        catch (ArgumentException) { icon.DropEncoded(); }
+                    }
+                    if (icon.Image == null) { icon.DropEncoded(); icon = null; }
+                }
+                bool fresh = icon == null;
+                if (fresh)
+                {
+                    string ext = Path.GetExtension(entry.Path).ToLowerInvariant();
+                    bool thumb = ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".gif" || ext == ".bmp" || ext == ".mp4" || ext == ".mov";
+                    var bmp = Shell.GetIcon(entry.Path, px, thumb ? 0 : 4);
+                    icon = new Thumbnail { Path = entry.Path, Stamp = entry.Stamp, Size = px, Image = bmp };
+                    if (bmp != null && entry.Stamp >= 0 && !cancelled())
+                    {
+                        icon.Encoded = new MemoryStream();
+                        try { bmp.Save(icon.Encoded, ImageFormat.Png); }
+                        catch (ExternalException) { icon.DropEncoded(); }
+                    }
+                }
+                lock (IconLock)
+                {
+                    if (cancelled()) { icon.DropImage(); icon.DropEncoded(); return; }
+                    Icons.Add(entry.Path, icon);
+                }
+                if (fresh) PostResult(cancelled, Invalidate);
+            }
+            PostResult(cancelled, Invalidate);
+        }
+
+        // La pila abierta tiene la propiedad del bitmap hasta que lo devuelve; la caché nunca invalida un dibujo activo.
+        static Thumbnail TakeCachedIcon(string path)
+        {
+            LinkedListNode<Thumbnail> node;
+            if (!SharedIcons.TryGetValue(path, out node)) return null;
+            SharedIcons.Remove(path);
+            IconAge.Remove(node);
+            sharedBytes -= node.Value.Encoded.Capacity;
+            return node.Value;
+        }
+
+        void ReturnIcons()
+        {
+            lock (IconLock)
+            {
+                foreach (var icon in Icons.Values)
+                {
+                    icon.DropImage();
+                    if (icon.Encoded == null) continue;
+                    int size = icon.Encoded.Capacity;
+                    if (cacheGeneration != iconGeneration || size > SharedIconBytes) { icon.DropEncoded(); continue; }
+                    var old = TakeCachedIcon(icon.Path);
+                    if (old != null) old.DropEncoded();
+                    while (SharedIcons.Count == SharedIconLimit || sharedBytes + size > SharedIconBytes)
+                        TakeCachedIcon(IconAge.First.Value.Path).DropEncoded();
+                    SharedIcons.Add(icon.Path, IconAge.AddLast(icon));
+                    sharedBytes += size;
+                }
+                Icons.Clear();
+            }
+        }
+
+        internal static void ClearSharedIcons()
+        {
+            lock (IconLock)
+            {
+                iconGeneration++;
+                foreach (var icon in IconAge) icon.DropEncoded();
+                IconAge.Clear();
+                SharedIcons.Clear();
+                sharedBytes = 0;
+            }
+        }
+
+        void PostResult(Func<bool> cancelled, Action publish)
+        {
+            if (cancelled()) return;
+            try { BeginInvoke(new Action(() => { if (!cancelled() && !IsDisposed) publish(); })); }
+            catch (InvalidOperationException) { }
+        }
+
+        static long SafeTime(string p) { try { return File.GetLastWriteTimeUtc(p).Ticks; } catch { return -1; } }
 
         protected override void OnDeactivate(EventArgs e) { base.OnDeactivate(e); if (!draggingOut) Close(); }
 
@@ -253,6 +441,15 @@ namespace MacDock
 
         protected override void OnFormClosed(FormClosedEventArgs e) { closing = true; base.OnFormClosed(e); }
 
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                closing = true;
+                ReturnIcons();
+            }
+            base.Dispose(disposing);
+        }
         protected override void OnKeyDown(KeyEventArgs e)
         {
             if (e.KeyCode == Keys.Escape) { if (filter != "") { filter = ""; Refilter(); } else Close(); }
@@ -370,10 +567,9 @@ namespace MacDock
             folders = dirs; byDate = date; stackTitle = title; Text = title;
             filter = ""; scroll = 0; hover = -1;
             entries = new List<Entry>();
-            LoadEntries();
             Arrange(Width);
             Invalidate();
-            StartLoader();
+            StartLoader(false);
         }
 
         protected override void OnPaint(PaintEventArgs pe)
@@ -382,7 +578,7 @@ namespace MacDock
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.InterpolationMode = InterpolationMode.HighQualityBicubic;
             g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-            Color fg = light ? Color.FromArgb(28, 28, 30) : Color.FromArgb(236, 236, 240);
+            Color fg = Ui.Text(light);
             Color sub = light ? Color.FromArgb(110, 110, 118) : Color.FromArgb(150, 150, 160);
 
             using (var tf = new Font(UiFont.Semi, 15f * s, FontStyle.Regular, GraphicsUnit.Pixel))
@@ -407,7 +603,7 @@ namespace MacDock
                 string ob = "Abrir en el Explorador";
                 var sz = g.MeasureString(ob, f);
                 openBtn = new RectangleF(Width - Pad - sz.Width - 16 * s, 11 * s, sz.Width + 16 * s, 26 * s);
-                using (var p = Round(openBtn, 6 * s))
+                using (var p = Ui.RoundPath(openBtn, 6 * s))
                 using (var bb = new SolidBrush(light ? Color.FromArgb(225, 225, 230) : Color.FromArgb(55, 55, 62))) g.FillPath(bb, p);
                 using (var b = new SolidBrush(fg)) g.DrawString(ob, f, b, openBtn.X + 8 * s, openBtn.Y + 5 * s);
             }
@@ -430,25 +626,26 @@ namespace MacDock
                     if (e.Group != group)
                     {
                         group = e.Group;
-                        int count = VisibleEntries().Count(v => v.Group == group);
+                        int count = groupCounts[group];
                         g.DrawString(group + "  (" + count + ")", gf, subB, Pad + 4 * s, e.Rect.Y - GroupH + 6 * s);
                     }
                     if (e.Rect.Bottom < scroll || e.Rect.Top > scroll + Height) continue;
-                    if (i == hover) using (var p = Round(RectangleF.Inflate(e.Rect, -3 * s, -3 * s), 8 * s)) g.FillPath(hovB, p);
+                    if (i == hover) using (var p = Ui.RoundPath(RectangleF.Inflate(e.Rect, -3 * s, -3 * s), 8 * s)) g.FillPath(hovB, p);
                     var ir = new RectangleF(e.Rect.X + (e.Rect.Width - IconSz) / 2, e.Rect.Y + 8 * s, IconSz, IconSz);
-                    Bitmap ic; lock (IconLock) { Icons.TryGetValue(e.Path + "|" + SafeTime(e.Path), out ic); }
+                    Thumbnail thumbnail; lock (IconLock) { Icons.TryGetValue(e.Path, out thumbnail); }
+                    Bitmap ic = thumbnail == null ? null : thumbnail.Image;
                     if (ic != null)
                     {
                         float k = Math.Min(IconSz / ic.Width, IconSz / ic.Height);
                         float w = ic.Width * k, h = ic.Height * k;
                         g.DrawImage(ic, ir.X + (IconSz - w) / 2, ir.Y + (IconSz - h), w, h);
                     }
-                    else using (var p = Round(RectangleF.Inflate(ir, -6 * s, -6 * s), 6 * s)) g.FillPath(hovB, p);
+                    else using (var p = Ui.RoundPath(RectangleF.Inflate(ir, -6 * s, -6 * s), 6 * s)) g.FillPath(hovB, p);
                     g.DrawString(e.Name, nf, fgB, new RectangleF(e.Rect.X + 4 * s, ir.Bottom + 5 * s, e.Rect.Width - 8 * s, nf.Height * 2.1f), nameFmt);
                 }
             }
             g.ResetTransform(); g.ResetClip();
-            if (filter != "" && !entries.Any(x => !x.Rect.IsEmpty))
+            if (filter != "" && groupCounts.Count == 0)
                 using (var f = new Font(UiFont.Reg, 13f * s, FontStyle.Regular, GraphicsUnit.Pixel))
                 using (var b = new SolidBrush(sub)) g.DrawString("Nada coincide con \"" + filter + "\"", f, b, Pad, HeaderH + 16 * s);
 
@@ -457,18 +654,11 @@ namespace MacDock
             {
                 float barH = Math.Max(30 * s, view * view / contentH);
                 float barY = HeaderH + (view - barH) * (scroll / (contentH - view));
-                using (var p = Round(new RectangleF(Width - 9 * s, barY + 3 * s, 6 * s, barH - 6 * s), 3 * s))
+                using (var p = Ui.RoundPath(new RectangleF(Width - 9 * s, barY + 3 * s, 6 * s, barH - 6 * s), 3 * s))
                 using (var b = new SolidBrush(light ? Color.FromArgb(70, 0, 0, 0) : Color.FromArgb(80, 255, 255, 255))) g.FillPath(b, p);
             }
         }
 
-        static GraphicsPath Round(RectangleF r, float rad)
-        {
-            var p = new GraphicsPath(); float d = rad * 2;
-            p.AddArc(r.X, r.Y, d, d, 180, 90); p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
-            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90); p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
-            p.CloseFigure(); return p;
-        }
     }
 
     // Mostrar / ocultar los iconos del escritorio (igual que clic derecho > Ver > Mostrar iconos del escritorio).

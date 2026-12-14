@@ -8,6 +8,127 @@ using System.Windows.Forms;
 
 namespace MacDock
 {
+    // Tokens del sistema visual. Solo se migran literales cuyo ARGB coincide byte a byte.
+    static class Ui
+    {
+        internal const int RowHeight = 48;
+
+        internal static Color Window(bool light) { return light ? Color.FromArgb(246, 246, 248) : Color.FromArgb(40, 40, 44); }
+        internal static Color Text(bool light) { return light ? Color.FromArgb(28, 28, 30) : Color.FromArgb(236, 236, 240); }
+        internal static Color Secondary(bool light) { return light ? Color.FromArgb(120, 120, 128) : Color.FromArgb(150, 150, 160); }
+        internal static Color Accent { get { return Color.FromArgb(10, 132, 255); } }
+        internal static Color Border(bool light) { return light ? Color.FromArgb(222, 222, 226) : Color.FromArgb(62, 62, 68); }
+        internal static Color Hover(bool light) { return light ? Color.FromArgb(18, 0, 0, 0) : Color.FromArgb(26, 255, 255, 255); }
+        internal static Color Focus(bool light) { return light ? Color.FromArgb(0, 103, 209) : Color.FromArgb(114, 179, 255); }
+        internal static Color LightInk { get { return Color.FromArgb(28, 28, 32); } }
+        internal static Color WhiteEdge { get { return Color.FromArgb(40, 255, 255, 255); } }
+
+        internal const int GlassStripHeight = 64;
+
+        internal static TextureBrush GlassStrip(bool light, bool shine)
+        {
+            using (var strip = new Bitmap(2, GlassStripHeight, System.Drawing.Imaging.PixelFormat.Format32bppPArgb))
+            {
+                for (int y = 0; y < GlassStripHeight; y++)
+                {
+                    int tint = light ? 247 - y * 6 / GlassStripHeight : 15 - y * 8 / GlassStripHeight;
+                    int reflection = !shine || y >= 13 ? 0 : (13 - y) * (light ? 7 : 12) / 13;
+                    var color = Color.FromArgb(245, tint + reflection, tint + reflection, tint + reflection + 1);
+                    strip.SetPixel(0, y, color);
+                    strip.SetPixel(1, y, color);
+                }
+                return new TextureBrush(strip, WrapMode.TileFlipY);
+            }
+        }
+
+        [DllImport("user32.dll")]
+        static extern bool SystemParametersInfo(uint action, uint param, out int value, uint flags);
+
+        [DllImport("user32.dll")]
+        static extern IntPtr MonitorFromPoint(Point point, uint flags);
+
+        [DllImport("shcore.dll")]
+        static extern int GetDpiForMonitor(IntPtr monitor, int kind, out uint x, out uint y);
+
+        internal static float ScaleAt(Point point, float fallback)
+        {
+            try
+            {
+                uint x, y;
+                if (GetDpiForMonitor(MonitorFromPoint(point, 2), 0, out x, out y) == 0 && x > 0) return x / 96f;
+            }
+            catch (DllNotFoundException) { }
+            catch (EntryPointNotFoundException) { }
+            return fallback;
+        }
+
+        internal static Rectangle FitToArea(Rectangle bounds, Rectangle area)
+        {
+            int w = Math.Min(bounds.Width, area.Width), h = Math.Min(bounds.Height, area.Height);
+            return new Rectangle(Math.Max(area.Left, Math.Min(bounds.X, area.Right - w)),
+                Math.Max(area.Top, Math.Min(bounds.Y, area.Bottom - h)), w, h);
+        }
+
+        internal static void KeepOnScreen(Form form)
+        {
+            if (form == null || form.IsDisposed || form.WindowState != FormWindowState.Normal) return;
+            var fitted = DisplayGeometry.Recover(Monitors(1, false), form.Bounds);
+            if (fitted == form.Bounds) return;
+            if (form.MinimumSize.Width > fitted.Width || form.MinimumSize.Height > fitted.Height)
+                form.MinimumSize = new Size(Math.Min(form.MinimumSize.Width, fitted.Width), Math.Min(form.MinimumSize.Height, fitted.Height));
+            form.Bounds = fitted;
+        }
+
+        internal static MonitorGeometry[] Monitors(float fallback, bool scale)
+        {
+            var screens = Screen.AllScreens;
+            var monitors = new MonitorGeometry[screens.Length];
+            for (int i = 0; i < screens.Length; i++)
+            {
+                var screen = screens[i];
+                monitors[i] = new MonitorGeometry(screen.Bounds, screen.WorkingArea,
+                    scale ? ScaleAt(screen.Bounds.Location, fallback) : fallback, screen.Primary);
+            }
+            return monitors;
+        }
+
+        internal static bool ClientAreaAnimation
+        {
+            get
+            {
+#if PERF_TEST
+                if (AnimationOverride.HasValue) return AnimationOverride.Value;
+#endif
+                const uint GetClientAreaAnimation = 0x1042;
+                int enabled;
+                return !SystemParametersInfo(GetClientAreaAnimation, 0, out enabled, 0) || enabled != 0;
+            }
+        }
+
+#if PERF_TEST
+        // Solo banco: el equipo de prueba puede tener las animaciones de Windows apagadas.
+        internal static bool? AnimationOverride;
+#endif
+
+        // El llamador conserva el path si el rectangulo no cambia; aqui no se cachea nada compartido.
+        internal static GraphicsPath RoundPath(RectangleF r, float rad)
+        {
+            var p = new GraphicsPath();
+            RoundPath(p, r, rad);
+            return p;
+        }
+
+        internal static void RoundPath(GraphicsPath p, RectangleF r, float rad)
+        {
+            p.Reset();
+            float d = rad * 2;
+            if (d <= 0) { p.AddRectangle(r); return; }
+            p.AddArc(r.X, r.Y, d, d, 180, 90); p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90); p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+        }
+    }
+
     // Menus estilo Mac: fondo oscuro (o claro), esquinas redondeadas, letra Inter y la opcion elegida en azul.
     static class MenuStyle
     {
@@ -16,11 +137,16 @@ namespace MacDock
         // Una sola fuente para todos los menus: antes se creaba una por apertura y no se liberaba.
         static Font menuFont;
         static Font MenuFont { get { return menuFont ?? (menuFont = new Font(UiFont.Reg, 9.75f)); } }
+        static Font boldFont;
+        internal static Font BoldFont { get { return boldFont ?? (boldFont = new Font(MenuFont, FontStyle.Bold)); } }
 
         // Un menu puede abrirse muchas veces: enganchar sus eventos una sola vez evita que los
         // manejadores se acumulen (el submenu recibia un Opening/Opened nuevo en cada apertura).
         static readonly ConditionalWeakTable<ToolStripDropDown, object> hooked =
             new ConditionalWeakTable<ToolStripDropDown, object>();
+        static int openMenus;
+        internal static bool MenuOpen { get { return openMenus != 0; } }
+        internal static event Action MenuOpened;
 
         public static ContextMenuStrip New(bool light)
         {
@@ -41,6 +167,16 @@ namespace MacDock
             object already;
             if (hooked.TryGetValue(d, out already)) return;
             hooked.Add(d, null);
+            bool counted = false;
+            Action<bool> updateOpen = visible =>
+            {
+                if (visible == counted) return;
+                counted = visible;
+                openMenus += visible ? 1 : -1;
+                if (visible && MenuOpened != null) MenuOpened();
+            };
+            d.VisibleChanged += (o, e) => updateOpen(d.Visible);
+            d.Disposed += (o, e) => updateOpen(false);
             d.Opening += (o, e) =>
             {
                 foreach (ToolStripItem it in d.Items)
@@ -149,7 +285,22 @@ namespace MacDock
                 Rectangle r;
                 f.Bounds = restore.TryGetValue(f.Handle, out r) ? r : new Rectangle(wa.Left + wa.Width / 8, wa.Top + wa.Height / 8, wa.Width * 3 / 4, wa.Height * 3 / 4);
             }
-            else { restore[f.Handle] = f.Bounds; f.Bounds = wa; }
+            else
+            {
+                IntPtr hwnd = f.Handle;
+                if (!restore.ContainsKey(hwnd))
+                {
+                    EventHandler forget = null;
+                    forget = (o, e) =>
+                    {
+                        restore.Remove(hwnd);
+                        f.HandleDestroyed -= forget;
+                    };
+                    f.HandleDestroyed += forget;
+                }
+                restore[hwnd] = f.Bounds;
+                f.Bounds = wa;
+            }
         }
 
         // bordes para redimensionar (se llama desde WndProc con WM_NCHITTEST)
@@ -174,11 +325,11 @@ namespace MacDock
         public MacRenderer(bool lightTheme) : base(new ProfessionalColorTable())
         {
             light = lightTheme;
-            bg = light ? Color.FromArgb(246, 246, 248) : Color.FromArgb(40, 40, 44);
-            fg = light ? Color.FromArgb(28, 28, 30) : Color.FromArgb(236, 236, 240);
+            bg = Ui.Window(light);
+            fg = Ui.Text(light);
             dim = light ? Color.FromArgb(150, 150, 156) : Color.FromArgb(120, 120, 128);
             sel = Color.FromArgb(10, 122, 255);
-            sep = light ? Color.FromArgb(222, 222, 226) : Color.FromArgb(62, 62, 68);
+            sep = Ui.Border(light);
             RoundedEdges = false;
         }
 
@@ -195,7 +346,7 @@ namespace MacDock
             if (!e.Item.Selected || !e.Item.Enabled) return;
             var g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias;
             var r = new RectangleF(2, 1, e.Item.Width - 4, e.Item.Height - 2);
-            using (var p = Round(r, 5)) using (var b = new SolidBrush(sel)) g.FillPath(b, p);
+            using (var p = Ui.RoundPath(r, 5)) using (var b = new SolidBrush(sel)) g.FillPath(b, p);
         }
 
         protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
@@ -229,14 +380,6 @@ namespace MacDock
                     new PointF(r.Left + r.Width * 0.42f, r.Top + r.Height * 0.76f),
                     new PointF(r.Left + r.Width * 0.84f, r.Top + r.Height * 0.26f) });
             }
-        }
-
-        static GraphicsPath Round(RectangleF r, float rad)
-        {
-            var p = new GraphicsPath(); float d = rad * 2;
-            p.AddArc(r.X, r.Y, d, d, 180, 90); p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
-            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90); p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
-            p.CloseFigure(); return p;
         }
     }
 }

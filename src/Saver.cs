@@ -96,7 +96,7 @@ namespace MacDock
         [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         interface IMMDeviceEnumerator
         {
-            [PreserveSig] int EnumAudioEndpoints(int flow, int mask, out IntPtr devices);
+            [PreserveSig] int EnumAudioEndpoints(int flow, uint mask, out IMMDeviceCollection devices);
             [PreserveSig] int GetDefaultAudioEndpoint(int flow, int role, out IMMDevice dev);
         }
 
@@ -104,6 +104,167 @@ namespace MacDock
         interface IMMDevice
         {
             [PreserveSig] int Activate(ref Guid iid, int ctx, IntPtr p, [MarshalAs(UnmanagedType.IUnknown)] out object o);
+            [PreserveSig] int OpenPropertyStore(uint access, out IPropertyStore store);
+            [PreserveSig] int GetId([MarshalAs(UnmanagedType.LPWStr)] out string id);
+        }
+
+        [ComImport, Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IMMDeviceCollection
+        {
+            [PreserveSig] int GetCount(out uint count);
+            [PreserveSig] int Item(uint index, out IMMDevice device);
+        }
+
+        [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IPropertyStore
+        {
+            [PreserveSig] int GetCount(out uint count);
+            [PreserveSig] int GetAt(uint index, out PropertyKey key);
+            [PreserveSig] int GetValue(ref PropertyKey key, out PropertyValue value);
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct PropertyKey { public Guid Format; public uint Id; }
+
+        [StructLayout(LayoutKind.Explicit, Size = 24)]
+        struct PropertyValue
+        {
+            [FieldOffset(0)] public ushort Type;
+            [FieldOffset(8)] public IntPtr Data;
+        }
+
+        [DllImport("ole32.dll")]
+        static extern int PropVariantClear(ref PropertyValue value);
+
+        internal sealed class Output
+        {
+            internal string Id, Name;
+            internal bool Default;
+        }
+
+        [ComImport, Guid("870AF99C-171D-4F9E-AF0D-E63DF40C2BC9")] class CPolicyConfigClient { }
+
+        [ComImport, Guid("F8679F50-850A-41CF-9C72-430F290290C8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IPolicyConfig
+        {
+            [PreserveSig] int GetMixFormat(IntPtr id, IntPtr format);
+            [PreserveSig] int GetDeviceFormat(IntPtr id, int useDefault, IntPtr format);
+            [PreserveSig] int ResetDeviceFormat(IntPtr id);
+            [PreserveSig] int SetDeviceFormat(IntPtr id, IntPtr endpoint, IntPtr mix);
+            [PreserveSig] int GetProcessingPeriod(IntPtr id, int useDefault, IntPtr current, IntPtr minimum);
+            [PreserveSig] int SetProcessingPeriod(IntPtr id, IntPtr period);
+            [PreserveSig] int GetShareMode(IntPtr id, IntPtr mode);
+            [PreserveSig] int SetShareMode(IntPtr id, IntPtr mode);
+            [PreserveSig] int GetPropertyValue(IntPtr id, int endpoint, IntPtr key, IntPtr value);
+            [PreserveSig] int SetPropertyValue(IntPtr id, int endpoint, IntPtr key, IntPtr value);
+            [PreserveSig] int SetDefaultEndpoint([MarshalAs(UnmanagedType.LPWStr)] string id, int role);
+        }
+
+        static string DefaultOutput(IMMDeviceEnumerator enumerator, int role)
+        {
+            IMMDevice device = null;
+            try
+            {
+                Marshal.ThrowExceptionForHR(enumerator.GetDefaultAudioEndpoint(0, role, out device));
+                if (device == null) throw new COMException("Windows no devolvió la salida predeterminada.");
+                string id;
+                Marshal.ThrowExceptionForHR(device.GetId(out id));
+                return id;
+            }
+            finally { if (device != null) Marshal.ReleaseComObject(device); }
+        }
+
+        internal static void SetDefaultOutput(string id)
+        {
+            object client = null;
+            IMMDeviceEnumerator enumerator = null;
+            try
+            {
+                client = new CPolicyConfigClient();
+                var policy = (IPolicyConfig)client;
+                enumerator = (IMMDeviceEnumerator)new MMDeviceEnumeratorCo();
+                var previous = new string[3];
+                for (int role = 0; role < previous.Length; role++) previous[role] = DefaultOutput(enumerator, role);
+                int changed = 0;
+                try
+                {
+                    for (; changed < previous.Length; changed++)
+                    {
+                        int hr = policy.SetDefaultEndpoint(id, changed);
+                        if (hr != 0) throw new COMException("SetDefaultEndpoint, rol " + changed, hr);
+                    }
+                    for (int role = 0; role < previous.Length; role++)
+                        if (!string.Equals(DefaultOutput(enumerator, role), id, StringComparison.OrdinalIgnoreCase))
+                            throw new COMException("GetDefaultAudioEndpoint: Windows no aplicó el rol " + role, unchecked((int)0x80004005));
+                }
+                catch
+                {
+                    for (int role = 0; role < changed; role++)
+                    {
+                        int hr = policy.SetDefaultEndpoint(previous[role], role);
+                        if (hr != 0) Program.Log(new COMException("Restauración de la salida de audio, rol " + role, hr));
+                    }
+                    throw;
+                }
+            }
+            finally
+            {
+                if (enumerator != null) Marshal.ReleaseComObject(enumerator);
+                if (client != null) Marshal.ReleaseComObject(client);
+            }
+        }
+
+        internal static List<Output> GetOutputs(System.Threading.CancellationToken token)
+        {
+            var names = new List<Output>();
+            if (token.IsCancellationRequested) return names;
+            IMMDeviceEnumerator enumerator = null;
+            IMMDeviceCollection devices = null;
+            IMMDevice active = null;
+            try
+            {
+                enumerator = (IMMDeviceEnumerator)new MMDeviceEnumeratorCo();
+                Marshal.ThrowExceptionForHR(enumerator.EnumAudioEndpoints(0, 1, out devices));
+                if (devices == null) return names;
+                string activeId = null;
+                if (enumerator.GetDefaultAudioEndpoint(0, 1, out active) == 0 && active != null)
+                    if (active.GetId(out activeId) < 0) activeId = null;
+                uint count;
+                Marshal.ThrowExceptionForHR(devices.GetCount(out count));
+                for (uint i = 0; i < count && !token.IsCancellationRequested; i++)
+                {
+                    IMMDevice device = null;
+                    IPropertyStore store = null;
+                    try
+                    {
+                        if (devices.Item(i, out device) != 0 || device == null) continue;
+                        if (device.OpenPropertyStore(0, out store) != 0 || store == null) continue;
+                        var key = new PropertyKey { Format = new Guid("A45C254E-DF1C-4EFD-8020-67D146A850E0"), Id = 14 };
+                        PropertyValue value;
+                        int result = store.GetValue(ref key, out value);
+                        try
+                        {
+                            if (result != 0 || value.Type != 31 || value.Data == IntPtr.Zero) continue;
+                            string name = Marshal.PtrToStringUni(value.Data), id;
+                            if (device.GetId(out id) == 0 && id != null)
+                                names.Add(new Output { Id = id, Name = name, Default = id == activeId });
+                        }
+                        finally { PropVariantClear(ref value); }
+                    }
+                    finally
+                    {
+                        if (store != null) Marshal.ReleaseComObject(store);
+                        if (device != null) Marshal.ReleaseComObject(device);
+                    }
+                }
+                return names;
+            }
+            finally
+            {
+                if (active != null) Marshal.ReleaseComObject(active);
+                if (devices != null) Marshal.ReleaseComObject(devices);
+                if (enumerator != null) Marshal.ReleaseComObject(enumerator);
+            }
         }
 
         [ComImport, Guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -189,29 +350,148 @@ namespace MacDock
             [PreserveSig] int GetMute([MarshalAs(UnmanagedType.Bool)] out bool pbMute);
         }
 
+        [ComImport, Guid("C02216F6-8C67-4B5B-9D00-D008E73E0064"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IAudioMeterInformation
+        {
+            [PreserveSig] int GetPeakValue(out float peak);
+        }
+
+        internal sealed class PeakMeter
+        {
+            readonly object gate = new object();
+            bool queued;
+            volatile bool active;
+            long stopAt;
+            internal volatile float Peak;
+
+            internal void Start()
+            {
+                lock (gate)
+                {
+                    active = true;
+                    if (queued) return;
+                    queued = true;
+                    System.Threading.ThreadPool.QueueUserWorkItem(_ => Read());
+                }
+            }
+
+            internal void Stop()
+            {
+                lock (gate)
+                {
+                    active = false;
+                    Peak = 0;
+                    stopAt = Stopwatch.GetTimestamp() + Stopwatch.Frequency / 2;
+                }
+            }
+
+            bool WaitForPlayback()
+            {
+                while (!active)
+                {
+                    lock (gate)
+                    {
+                        if (active) return true;
+                        if (Stopwatch.GetTimestamp() >= stopAt) { queued = false; return false; }
+                    }
+                    System.Threading.Thread.Sleep(33);
+                }
+                return true;
+            }
+
+            void Read()
+            {
+                while (WaitForPlayback())
+                {
+                    IMMDeviceEnumerator en = null;
+                    IMMDevice device = null;
+                    object meter = null;
+                    try
+                    {
+                        en = (IMMDeviceEnumerator)new MMDeviceEnumeratorCo();
+                        Guid iid = typeof(IAudioMeterInformation).GUID;
+                        if (en.GetDefaultAudioEndpoint(0, 1, out device) == 0 && device != null &&
+                            device.Activate(ref iid, 23, IntPtr.Zero, out meter) == 0 && meter != null)
+                        {
+                            var input = (IAudioMeterInformation)meter;
+                            float level;
+                            // Reopen periodically to follow a change of default output without a notification hook.
+                            for (int i = 0; i < 90 && active; i++)
+                            {
+                                Peak = input.GetPeakValue(out level) == 0 && level >= 0 && level <= 1 ? level : 0;
+                                System.Threading.Thread.Sleep(33);
+                            }
+                            continue;
+                        }
+                    }
+                    catch (COMException) { }
+                    catch (InvalidCastException) { }
+                    finally
+                    {
+                        if (meter != null) Marshal.ReleaseComObject(meter);
+                        if (device != null) Marshal.ReleaseComObject(device);
+                        if (en != null) Marshal.ReleaseComObject(en);
+                    }
+                    Peak = 0;
+                    for (int i = 0; i < 15 && active; i++) System.Threading.Thread.Sleep(33);
+                }
+            }
+        }
+
         public static float GetMasterVolume(out bool muted)
         {
-            muted = false;
+            bool currentMute = false;
+            float currentLevel = 0.5f;
+            WithVolume(ep => ep.GetMasterVolumeLevelScalar(out currentLevel) == 0 && ep.GetMute(out currentMute) == 0);
+            muted = currentMute;
+            return Math.Max(0f, Math.Min(1f, currentLevel));
+        }
+
+        static bool WithVolume(Func<IAudioEndpointVolume, bool> action)
+        {
             IMMDeviceEnumerator en = null; IMMDevice dev = null; IAudioEndpointVolume ep = null;
             try
             {
                 en = (IMMDeviceEnumerator)new MMDeviceEnumeratorCo();
-                if (en.GetDefaultAudioEndpoint(0, 1, out dev) != 0 || dev == null) return 0.5f;
+                if (en.GetDefaultAudioEndpoint(0, 1, out dev) != 0 || dev == null) return false;
                 Guid iid = typeof(IAudioEndpointVolume).GUID; object o;
-                if (dev.Activate(ref iid, 23, IntPtr.Zero, out o) != 0 || o == null) return 0.5f;
+                if (dev.Activate(ref iid, 23, IntPtr.Zero, out o) != 0 || o == null) return false;
                 ep = (IAudioEndpointVolume)o;
-                float lvl = 0.5f;
-                ep.GetMasterVolumeLevelScalar(out lvl);
-                ep.GetMute(out muted);
-                return Math.Max(0f, Math.Min(1f, lvl));
+                return action(ep);
             }
-            catch { return 0.5f; }
+            catch { return false; }
             finally
             {
                 if (ep != null) Marshal.ReleaseComObject(ep);
                 if (dev != null) Marshal.ReleaseComObject(dev);
                 if (en != null) Marshal.ReleaseComObject(en);
             }
+        }
+
+        internal static bool StepVolume(int direction, out float volume, out bool muted)
+        {
+            float level = 0;
+            bool mute = false;
+            bool ok = WithVolume(ep =>
+            {
+                var ctx = Guid.Empty;
+                if (ep.GetMute(out mute) != 0) return false;
+                if (direction == 0)
+                {
+                    if (ep.SetMute(!mute, ref ctx) != 0) return false;
+                }
+                else
+                {
+                    if (mute && direction > 0 && ep.SetMute(false, ref ctx) != 0) return false;
+                    if (ep.GetMasterVolumeLevelScalar(out level) != 0) return false;
+                    int hr = ep.SetMasterVolumeLevelScalar(Math.Max(0f, Math.Min(1f, level + direction / 16f)), ref ctx);
+                    if (hr != 0) return false;
+                }
+                return ep.GetMasterVolumeLevelScalar(out level) == 0 && ep.GetMute(out mute) == 0;
+            });
+            volume = Math.Max(0f, Math.Min(1f, level));
+            muted = mute;
+            return ok;
         }
 
         // Volumen: trabajador serializado con intervalo ~50 ms y ultimo valor ganador. El slider
@@ -266,25 +546,13 @@ namespace MacDock
 
         static void ApplyVolume(float level, bool? mute)
         {
-            IMMDeviceEnumerator en = null; IMMDevice dev = null; IAudioEndpointVolume ep = null;
-            try
+            WithVolume(ep =>
             {
-                en = (IMMDeviceEnumerator)new MMDeviceEnumeratorCo();
-                if (en.GetDefaultAudioEndpoint(0, 1, out dev) != 0 || dev == null) return;
-                Guid iid = typeof(IAudioEndpointVolume).GUID; object o;
-                if (dev.Activate(ref iid, 23, IntPtr.Zero, out o) != 0 || o == null) return;
-                ep = (IAudioEndpointVolume)o;
                 Guid ctx = Guid.Empty;
-                if (level >= 0f) ep.SetMasterVolumeLevelScalar(Math.Max(0f, Math.Min(1f, level)), ref ctx);
-                if (mute.HasValue) ep.SetMute(mute.Value, ref ctx);
-            }
-            catch { }
-            finally
-            {
-                if (ep != null) Marshal.ReleaseComObject(ep);
-                if (dev != null) Marshal.ReleaseComObject(dev);
-                if (en != null) Marshal.ReleaseComObject(en);
-            }
+                bool ok = level < 0f || ep.SetMasterVolumeLevelScalar(Math.Max(0f, Math.Min(1f, level)), ref ctx) == 0;
+                if (mute.HasValue) ok = ep.SetMute(mute.Value, ref ctx) == 0 && ok;
+                return ok;
+            });
         }
     }
 
@@ -341,6 +609,7 @@ namespace MacDock
         static float pending = -1f, lastVal = 1f;
         static DateTime lastApply = DateTime.MinValue;
         static bool initialised, gammaActive;
+        static bool panelOnly;
 
         static string Marker { get { return Path.Combine(Program.DataDir, "gamma.marker"); } }
 
@@ -362,12 +631,50 @@ namespace MacDock
         }
 
         // Ultimo valor gana: la UI puede llamar en cada pixel del arrastre sin saturar el monitor.
-        public static void Set(float val)
+        internal static bool TryReadPanelBrightness(out float value)
+        {
+            value = lastVal;
+            try
+            {
+                using (var methods = new System.Management.ManagementObjectSearcher(@"root\WMI",
+                    "SELECT InstanceName FROM WmiMonitorBrightnessMethods WHERE Active = TRUE"))
+                using (var available = methods.Get())
+                {
+                    if (available.Count == 0) return false;
+                }
+                using (var sensor = new System.Management.ManagementObjectSearcher(@"root\WMI",
+                    "SELECT CurrentBrightness FROM WmiMonitorBrightness WHERE Active = TRUE"))
+                using (var readings = sensor.Get())
+                    foreach (System.Management.ManagementObject reading in readings)
+                        using (reading) { value = Convert.ToByte(reading["CurrentBrightness"]) / 100f; return true; }
+            }
+            catch (System.Management.ManagementException) { }
+            catch (COMException) { }
+            catch (UnauthorizedAccessException) { }
+            return false;
+        }
+
+        static void SetPanelBrightness(float value)
+        {
+            try
+            {
+                using (var methods = new System.Management.ManagementObjectSearcher(@"root\WMI",
+                    "SELECT * FROM WmiMonitorBrightnessMethods WHERE Active = TRUE"))
+                using (var results = methods.Get())
+                    foreach (System.Management.ManagementObject panel in results)
+                        using (panel) panel.InvokeMethod("WmiSetBrightness", new object[] { 0u, (byte)Math.Round(value * 100) });
+            }
+            catch (System.Management.ManagementException) { }
+            catch (COMException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+
+        public static void Set(float val, bool hardwarePanelOnly = false)
         {
             val = Clamp(val);
             lock (Sync)
             {
-                lastVal = val; pending = val;
+                lastVal = val; pending = val; panelOnly = hardwarePanelOnly;
                 if (worker == null || !worker.IsAlive)
                 {
                     worker = new System.Threading.Thread(Loop);
@@ -389,10 +696,12 @@ namespace MacDock
                     int wait = 50 - (int)(DateTime.Now - lastApply).TotalMilliseconds;
                     if (wait > 0) System.Threading.Thread.Sleep(wait);
                     float v;
-                    lock (Sync) { v = pending; pending = -1f; }
+                    bool panel;
+                    lock (Sync) { v = pending; pending = -1f; panel = panelOnly; }
                     if (v < 0f) break;
                     lastApply = DateTime.Now;
-                    Apply(v);
+                    if (panel) SetPanelBrightness(v);
+                    else Apply(v);
                     lock (Sync) { if (pending < 0f) break; }
                 }
             }
@@ -703,23 +1012,32 @@ namespace MacDock
         [DllImport("powrprof.dll")] static extern uint PowerSetActiveScheme(IntPtr RootPowerKey, ref Guid SchemeGuid);
         [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr hMem);
 
-        static ulong prevIdle, prevKernel, prevUser;
-        static int lastCpu = 8;
+        internal struct CpuSample
+        {
+            internal ulong Idle, Kernel, User;
+            internal int Last;
+        }
+        static CpuSample centerCpu = new CpuSample { Last = 8 };
 
         public static void SampleCpuAndRam(out int cpuPct, out int ramPct, out float ramUsedGb, out float ramTotalGb)
         {
-            cpuPct = lastCpu; ramPct = 0; ramUsedGb = 0f; ramTotalGb = 16f;
+            SampleCpuAndRam(ref centerCpu, out cpuPct, out ramPct, out ramUsedGb, out ramTotalGb);
+        }
+
+        internal static void SampleCpuAndRam(ref CpuSample sample, out int cpuPct, out int ramPct, out float ramUsedGb, out float ramTotalGb)
+        {
+            cpuPct = sample.Last; ramPct = 0; ramUsedGb = 0f; ramTotalGb = 16f;
             try
             {
                 ulong idle, kernel, user;
                 if (GetSystemTimes(out idle, out kernel, out user))
                 {
-                    ulong dIdle = idle - prevIdle, dKernel = kernel - prevKernel, dUser = user - prevUser;
+                    ulong dIdle = idle - sample.Idle, dKernel = kernel - sample.Kernel, dUser = user - sample.User;
                     ulong total = dKernel + dUser;
-                    if (prevKernel != 0 && total > 0)
-                        lastCpu = (int)Math.Max(1, Math.Min(100, Math.Round((1.0 - (double)dIdle / total) * 100.0)));
-                    prevIdle = idle; prevKernel = kernel; prevUser = user;
-                    cpuPct = lastCpu;
+                    if (sample.Kernel != 0 && total > 0)
+                        sample.Last = (int)Math.Max(1, Math.Min(100, Math.Round((1.0 - (double)dIdle / total) * 100.0)));
+                    sample.Idle = idle; sample.Kernel = kernel; sample.User = user;
+                    cpuPct = sample.Last;
                 }
             }
             catch { }
@@ -823,7 +1141,7 @@ namespace MacDock
         }
 
         // ---- Caratula via GSMTC (WinRT por reflexion) ----
-        // Solo se carga la primera vez que se abre el panel; nunca al arrancar MacDock.
+        // No se carga hasta que el Centro de Control o la isla necesitan multimedia.
         static readonly object GsLock = new object();
         static Type gsMgrT, gsPropsT, gsStreamT, gsRefT;
         static object gsMgr;
@@ -958,9 +1276,10 @@ namespace MacDock
         // Devuelve los datos de la sesion GSMTC actual y, si la clave cambio, una copia propia de la
         // caratula (72 px por defecto). El stream de WinRT se cierra siempre con IDisposable.
         public static void GetArtwork(int size, string knownKey, out string key, out string title, out string artist,
-                                      out bool playing, out Bitmap art)
+                                      out bool playing, out Bitmap art, out double position, out long positionStamp)
         {
             key = null; title = null; artist = null; playing = false; art = null;
+            position = -1; positionStamp = 0;
             if (size <= 0) size = 72;
             try
             {
@@ -968,7 +1287,7 @@ namespace MacDock
                 if (mgr == null) return;
                 object session = MethodOf(gsMgrT, "GetCurrentSession").Invoke(mgr, null);
                 if (session == null) return;
-                object info = null, props = null, thumb = null, rs = null;
+                object info = null, timeline = null, props = null, thumb = null, rs = null;
                 try
                 {
                     try
@@ -977,15 +1296,39 @@ namespace MacDock
                         object st = info == null ? null : PropOf(info.GetType(), "PlaybackStatus").GetValue(info, null);
                         if (st != null) playing = Convert.ToInt32(st) == 4;   // Playing
                     }
+#if DEBUG
+                    catch (Exception ex) { Program.DebugFailure(ex); }
+#else
                     catch { }
+#endif
+                    try
+                    {
+                        timeline = MethodOf(session.GetType(), "GetTimelineProperties").Invoke(session, null);
+                        var type = timeline.GetType();
+                        var elapsed = (TimeSpan)PropOf(type, "Position").GetValue(timeline, null);
+                        var updated = (DateTimeOffset)PropOf(type, "LastUpdatedTime").GetValue(timeline, null);
+                        var end = (TimeSpan)PropOf(type, "EndTime").GetValue(timeline, null);
+                        if (end > TimeSpan.Zero)
+                        {
+                            double delta = playing ? Math.Max(0, (DateTimeOffset.UtcNow - updated).TotalSeconds) : 0;
+                            position = Math.Min(end.TotalSeconds, Math.Max(0, elapsed.TotalSeconds + delta));
+                            positionStamp = Stopwatch.GetTimestamp();
+                        }
+                    }
+#if DEBUG
+                    catch (Exception ex) { Program.DebugFailure(ex); }
+#else
+                    catch { }
+#endif
                     props = AwaitOp(MethodOf(session.GetType(), "TryGetMediaPropertiesAsync").Invoke(session, null), gsPropsT);
                     if (props == null) return;
 
                     title = (string)PropOf(gsPropsT, "Title").GetValue(props, null);
                     artist = (string)PropOf(gsPropsT, "Artist").GetValue(props, null);
                     string album = (string)PropOf(gsPropsT, "AlbumTitle").GetValue(props, null);
-                    key = (title ?? "") + "|" + (artist ?? "") + "|" + (album ?? "");
-                    if (key == "||") { key = null; return; }
+                    if (string.IsNullOrEmpty(title) && string.IsNullOrEmpty(artist) && string.IsNullOrEmpty(album)) return;
+                    string source = (string)PropOf(session.GetType(), "SourceAppUserModelId").GetValue(session, null);
+                    key = source + "|" + title + "|" + artist + "|" + album;
                     if (knownKey != null && key == knownKey) return;
 
                     thumb = PropOf(gsPropsT, "Thumbnail").GetValue(props, null);
@@ -1030,7 +1373,7 @@ namespace MacDock
                 finally
                 {
                     // RCWs creados en esta llamada: se liberan aqui y no esperan al finalizador.
-                    FreeRcw(rs); FreeRcw(thumb); FreeRcw(props); FreeRcw(info); FreeRcw(session);
+                    FreeRcw(rs); FreeRcw(thumb); FreeRcw(props); FreeRcw(timeline); FreeRcw(info); FreeRcw(session);
                 }
             }
             catch (Exception ex) { Program.Log(ex); if (art != null) { art.Dispose(); art = null; } }
@@ -1043,8 +1386,7 @@ namespace MacDock
             try { Marshal.ReleaseComObject(o); } catch { }
         }
 
-        // Suelta el gestor GSMTC cuando se cierra el panel: no queda referenciado fuera del panel
-        // abierto. La siguiente apertura vuelve a pedirlo con RequestAsync.
+        // El monitor libera el gestor en segundo plano cuando se va el último consumidor.
         public static void ReleaseGs()
         {
             lock (GsLock)
@@ -1142,21 +1484,28 @@ namespace MacDock
         [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
         DateTime enteredAt = DateTime.MaxValue; int corner = 0; bool fired = false;
 
-        // con la barra superior activa, el logo esta arriba-izquierda: la esquina de ventanas pasa a arriba-derecha
-        public void Tick(Screen scr, bool menuBarOn)
+        internal static int PhysicalCorner(Point c, Rectangle b)
         {
-            var c = Cursor.Position; var b = scr.Bounds;
-            int now = 0;
-            if (!menuBarOn && c.X <= b.Left + 1 && c.Y <= b.Top + 1) now = 1;
-            else if (menuBarOn && c.X >= b.Right - 2 && c.Y <= b.Top + 1) now = 1;
-            else if (c.X <= b.Left + 1 && c.Y >= b.Bottom - 2) now = 2;
+            if (!b.Contains(c)) return 0;
+            if (c.Y <= b.Top + 1) return c.X <= b.Left + 1 ? 1 : c.X >= b.Right - 2 ? 2 : 0;
+            if (c.Y >= b.Bottom - 2) return c.X <= b.Left + 1 ? 3 : c.X >= b.Right - 2 ? 4 : 0;
+            return 0;
+        }
+
+        public bool Tick(Screen scr, bool menuBarOn, bool systemCorners, int launcher)
+        {
+            int physical = PhysicalCorner(Cursor.Position, scr.Bounds);
+            int now = physical == 0 ? 0 : physical == launcher ? 3 :
+                systemCorners && physical == (menuBarOn ? 2 : 1) ? 1 : systemCorners && physical == 3 ? 2 : 0;
             bool buttons = (GetAsyncKeyState(0x01) & 0x8000) != 0 || (GetAsyncKeyState(0x02) & 0x8000) != 0;
-            if (now == 0 || buttons) { corner = 0; fired = false; enteredAt = DateTime.MaxValue; return; }
-            if (now != corner) { corner = now; fired = false; enteredAt = DateTime.Now; return; }
-            if (fired || (DateTime.Now - enteredAt).TotalMilliseconds < 350) return;
+            if (now == 0 || buttons) { corner = 0; fired = false; enteredAt = DateTime.MaxValue; return false; }
+            if (now != corner) { corner = now; fired = false; enteredAt = DateTime.Now; return false; }
+            if (fired || (DateTime.Now - enteredAt).TotalMilliseconds < 350) return false;
             fired = true;
+            if (corner == 3) return true;
             if (corner == 1) N.PressKeys(0x5B, 0x09);      // Win+Tab: vista de todas las ventanas
             else N.PressKeys(0x5B, 0x44);                  // Win+D: escritorio
+            return false;
         }
     }
 }

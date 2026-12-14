@@ -1,0 +1,8 @@
+MacDock portable para Windows 10/11 x64. No requiere instalación ni administrador.
+Extrae el ZIP completo en una carpeta de tu usuario y abre MacDock.exe desde allí.
+Conserva la configuración en %LOCALAPPDATA%\MacDock. El inicio con Windows es opcional en Ajustes > General.
+El ejecutable no está firmado. SmartScreen o Defender pueden avisar por ser un programa nuevo y sin firma.
+Si hay una detección, detente. No restaures el archivo ni añadas exclusiones.
+Para comprobarlo: Get-FileHash -Algorithm SHA256 -LiteralPath .\MacDock.exe
+SHA256: {EXE_SHA256}. El código fuente está en src/ del repositorio MacDock (mac-os-main).
+Fuente Inter: licencia SIL OFL incluida.

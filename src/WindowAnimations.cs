@@ -42,19 +42,22 @@ namespace MacDock
         public int AnimGenieVel = -1;
         public int GenieDurationMs
         {
-            get
+            get { return DurationForGenie(AnimGenieVel); }
+        }
+
+        internal static int DurationForGenie(int speed)
+        {
+            switch (speed)
             {
-                switch (AnimGenieVel)
-                {
-                    case 0: return 500;
-                    case 1: return 350;
-                    case 2: return 250;
-                    default: return 290;
-                }
+                case 0: return 500;
+                case 1: return 350;
+                case 2: return 250;
+                default: return 290;
             }
         }
         public bool AnimCerrarScale = true;    // cierre scale+fade
         public bool Diagnostico     = false;   // logs temporales del motor
+        public bool ClientAreaAnimation = true;
 
         public bool AbrirEnabled   { get { return AnimVentanas && AnimAbrirScale;  } }
         public bool GenieEnabled   { get { return AnimVentanas && AnimMinGenie;    } }
@@ -65,6 +68,55 @@ namespace MacDock
     // Tipo de animacion
     // -------------------------------------------------------------------------
     enum AnimKind { Open, Genie, Close }
+
+    static class AnimationShape
+    {
+        internal const int OpenDuration = 200, CloseDuration = 160;
+        const float OpenStart = 0.88f, CloseEnd = 0.92f, OpenAlphaStart = 210f;
+
+        internal static float ScaleAt(bool opening, float t)
+        {
+            float ease = EaseOut(t);
+            return opening ? OpenStart + (1f - OpenStart) * ease : 1f - (1f - CloseEnd) * ease;
+        }
+
+        internal static byte AlphaAt(bool opening, float t)
+        {
+            float ease = EaseOut(t);
+            return opening ? (byte)(OpenAlphaStart + (255 - OpenAlphaStart) * ease) : (byte)(255 * (1f - ease));
+        }
+
+        internal static Rectangle Scale(Rectangle bounds, float scale)
+        {
+            int w = Math.Max(1, (int)(bounds.Width * scale));
+            int h = Math.Max(1, (int)(bounds.Height * scale));
+            return new Rectangle((bounds.Width - w) / 2, (bounds.Height - h) / 2, w, h);
+        }
+
+        internal static RectangleF GenieSegment(int width, int height, Point target, int index, int count, float progress)
+        {
+            const float iconWidth = 60f;
+            float heightPerStrip = (float)height / count;
+            float stripProgress = Math.Min(1f, progress + (1f - progress) * ((float)index / count));
+            float remaining = 1f - stripProgress;
+            float w = Math.Max(1f, width * remaining + iconWidth * stripProgress);
+            float y = index * heightPerStrip;
+            float top = y * remaining + target.Y * stripProgress;
+            float bottom = (y + heightPerStrip) * remaining + target.Y * stripProgress;
+            return new RectangleF(target.X - w / 2f, top, w, bottom <= top ? 1f : bottom - top);
+        }
+
+        internal static float EaseOut(float t)
+        {
+            float u = 1f - t;
+            return 1f - u * u;
+        }
+
+        internal static float EaseInOut(float t)
+        {
+            return (float)(0.5 - 0.5 * Math.Cos(Math.PI * t));
+        }
+    }
 
     // -------------------------------------------------------------------------
     // Estado de una animacion activa
@@ -80,42 +132,20 @@ namespace MacDock
 
         // Para Genie: destino en pantalla (centro del icono del dock)
         public Point    GenieTarget;
+        public bool     GenieFallback;
         public int      GenieDurationMs;
 
         // Overlay y bitmap de la animacion
         public AnimOverlay Overlay;
         public Bitmap      Snapshot;   // captura de la ventana; propiedad de AnimState
-        public Bitmap      Frame;      // lienzo reutilizable del overlay
-        public Graphics    FrameG;
 
         // Dimensiones originales de la ventana al iniciar la animacion
         public Rectangle OrigBounds;
-
-        // Devuelve el lienzo reutilizable, limpio y con el tamano pedido.
-        // Evita crear y destruir un Bitmap/Graphics en cada fotograma.
-        public Bitmap BeginFrame(int w, int h)
-        {
-            if (w <= 0 || h <= 0) return null;
-            if (Frame == null || Frame.Width != w || Frame.Height != h)
-            {
-                if (FrameG != null) { try { FrameG.Dispose(); } catch { } FrameG = null; }
-                if (Frame != null) { try { Frame.Dispose(); } catch { } Frame = null; }
-                Frame = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
-                FrameG = Graphics.FromImage(Frame);
-                FrameG.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                FrameG.SmoothingMode     = SmoothingMode.HighQuality;
-                FrameG.PixelOffsetMode   = PixelOffsetMode.HighQuality;
-            }
-            FrameG.Clear(Color.Transparent);
-            return Frame;
-        }
 
         public void Dispose()
         {
             try { if (Overlay  != null) { Overlay.SafeClose(); Overlay = null; } } catch { }
             try { if (Snapshot != null) { Snapshot.Dispose(); Snapshot = null; } } catch { }
-            try { if (FrameG   != null) { FrameG.Dispose(); FrameG = null; } } catch { }
-            try { if (Frame    != null) { Frame.Dispose(); Frame = null; } } catch { }
             try { if (Clock    != null) { Clock.Stop(); Clock = null; } } catch { }
         }
     }
@@ -165,6 +195,7 @@ namespace MacDock
         const int WS_EX_TOPMOST    = 0x8;
 
         bool _closed;
+        readonly RenderSurface surface = new RenderSurface(true);
 
         public AnimOverlay()
         {
@@ -187,46 +218,35 @@ namespace MacDock
 
         protected override bool ShowWithoutActivation { get { return true; } }
 
-        // Pinta el bitmap con transparencia por pixel usando UpdateLayeredWindow.
-        // bmp debe ser Format32bppPArgb. alpha es 0-255 (opacidad global).
-        public void UpdateFrame(Bitmap bmp, Rectangle bounds, byte alpha)
+        internal Graphics BeginFrame(Rectangle bounds)
         {
-            if (_closed || bmp == null) return;
-            try
-            {
-                IntPtr screenDc = N.GetDC(IntPtr.Zero);
-                if (screenDc == IntPtr.Zero) return;
-                IntPtr memDc = N.CreateCompatibleDC(screenDc);
-                if (memDc == IntPtr.Zero) { N.ReleaseDC(IntPtr.Zero, screenDc); return; }
+            if (_closed) return null;
+            var frame = surface.Prepare(bounds.Width, bounds.Height);
+            if (frame == null) return null;
+            frame.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            frame.SmoothingMode = SmoothingMode.HighQuality;
+            frame.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            frame.Clear(Color.Transparent);
+            return frame;
+        }
 
-                IntPtr hbmp = IntPtr.Zero;
-                IntPtr hOld = IntPtr.Zero;
-                try
-                {
-                    hbmp = bmp.GetHbitmap(Color.FromArgb(0));
-                    hOld = N.SelectObject(memDc, hbmp);
+        internal bool Present(Rectangle bounds, byte alpha)
+        {
+            return !_closed && surface.Present(this, bounds.X, bounds.Y, alpha);
+        }
 
-                    var pDst  = new N.POINT { x = bounds.X, y = bounds.Y };
-                    var pSrc  = new N.POINT { x = 0, y = 0 };
-                    var size  = new N.SIZE  { cx = bounds.Width, cy = bounds.Height };
-                    var blend = new N.BLENDFUNCTION
-                    {
-                        BlendOp             = 0,   // AC_SRC_OVER
-                        BlendFlags          = 0,
-                        SourceConstantAlpha = alpha,
-                        AlphaFormat         = 1    // AC_SRC_ALPHA
-                    };
-                    N.UpdateLayeredWindow(Handle, screenDc, ref pDst, ref size, memDc, ref pSrc, 0, ref blend, 2);
-                }
-                finally
-                {
-                    if (hOld  != IntPtr.Zero) N.SelectObject(memDc, hOld);
-                    if (hbmp  != IntPtr.Zero) N.DeleteObject(hbmp);
-                    N.DeleteDC(memDc);
-                    N.ReleaseDC(IntPtr.Zero, screenDc);
-                }
-            }
-            catch { }
+        internal void UpdateFrame(Bitmap bmp, Rectangle bounds, byte alpha)
+        {
+            var frame = BeginFrame(bounds);
+            if (frame == null || bmp == null) return;
+            frame.DrawImage(bmp, new Rectangle(Point.Empty, bounds.Size));
+            Present(bounds, alpha);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) surface.Dispose();
+            base.Dispose(disposing);
         }
 
         public void SafeClose()
@@ -242,7 +262,7 @@ namespace MacDock
     // -------------------------------------------------------------------------
     // WindowAnimationManager � singleton central
     // -------------------------------------------------------------------------
-    static class WindowAnimationManager
+    static partial class WindowAnimationManager
     {
         // ----- API adicional necesaria -----
         [DllImport("dwmapi.dll")]
@@ -271,8 +291,21 @@ namespace MacDock
         static extern bool StretchBlt(IntPtr hdcDest, int nXOriginDest, int nYOriginDest, int nWidthDest, int nHeightDest, IntPtr hdcSrc, int nXOriginSrc, int nYOriginSrc, int nWidthSrc, int nHeightSrc, uint dwRop);
         [DllImport("gdi32.dll")]
         static extern int SetStretchBltMode(IntPtr hdc, int iStretchMode);
+        [DllImport("gdi32.dll")]
+        static extern bool GdiFlush();
+        [DllImport("gdi32.dll")]
+        static extern bool BitBlt(IntPtr dest, int x, int y, int width, int height, IntPtr source, int sx, int sy, uint rop);
         [DllImport("user32.dll")]
         static extern int GetWindowLong(IntPtr hwnd, int idx);
+        [StructLayout(LayoutKind.Sequential)]
+        struct WindowPlacement
+        {
+            public int Length, Flags, ShowCommand;
+            public N.POINT MinPosition, MaxPosition;
+            public N.RECT Normal;
+        }
+        [DllImport("user32.dll")]
+        static extern bool GetWindowPlacement(IntPtr hwnd, ref WindowPlacement placement);
         const uint SRCCOPY = 0x00CC0020;
         const int HALFTONE = 4;
 
@@ -290,21 +323,13 @@ namespace MacDock
         const int MAX_CONCURRENT         = 2;
         const int TIMER_INTERVAL_MS      = 16;
 
-        // Duraciones de las animaciones (ms)
-        const double DUR_OPEN  = 200.0;
-        const double DUR_CLOSE = 160.0;
-
-        // Parametros de apertura
-        const float OPEN_SCALE_START   = 0.88f;
-        const float OPEN_ALPHA_START   = 210f;    // ~82 %
-        // Parametros de cierre
-        const float CLOSE_SCALE_END    = 0.92f;
         // Segmentos Genie
         const int   GENIE_SEGMENTS     = 30;
         // Cache de captura: tamano maximo y tiempo maximo de reutilizacion (ms)
-        const int   SNAP_MAX_W         = 960;
-        const int   SNAP_MAX_H         = 540;
-        const double SNAP_MAX_AGE_MS   = 2000.0;
+        const int   SNAP_MAX_W         = 1920;
+        const int   SNAP_MAX_H         = 1080;
+        const int   SNAP_MAX_AGE_MS     = 10000;
+        const int   OPEN_WAIT_MS        = 120;
         const double SNAP_REFRESH_MS   = 500.0;   // refresco maximo con la misma ventana
 
         // ----- Estado global -----
@@ -318,11 +343,22 @@ namespace MacDock
         // ----- Cache de captura de la ventana de primer plano -----
         static IntPtr   _snapHwnd;
         static uint     _snapPid;
+        static RenderSurface _snapSurface = new RenderSurface(true);
         static Bitmap   _snapBmp;
-        static DateTime _snapAt = DateTime.MinValue;
+        static long _snapAt;
         static Rectangle _snapBounds;
         static long     _snapGen;
         static WinMeta  _snapMeta;
+        static bool _snapMaximized;
+
+        sealed class PendingOpen
+        {
+            internal uint Pid;
+            internal long Gen, Started;
+            internal System.Windows.Forms.Timer Timer;
+            internal bool Posted;
+        }
+        static readonly Dictionary<IntPtr, PendingOpen> _pendingOpen = new Dictionary<IntPtr, PendingOpen>();
 
         // Cierres pendientes de confirmar (HWND -> copia del snapshot + metadatos)
         static readonly Dictionary<IntPtr, PendingClose> _pendingClose = new Dictionary<IntPtr, PendingClose>();
@@ -351,14 +387,16 @@ namespace MacDock
 
         // Referencia al Dock para obtener info de iconos
         static Func<IntPtr, uint, Point?> _getIconCenter;   // hwnd,pid -> punto central del icono en pantalla
+        static Func<Rectangle, Point> _getFallbackTarget;
 
         // -------------------------------------------------------------------------
         // Inicializacion y configuracion
         // -------------------------------------------------------------------------
-        public static void Init(Control uiControl, Func<IntPtr, uint, Point?> getIconCenter)
+        public static void Init(Control uiControl, Func<IntPtr, uint, Point?> getIconCenter, Func<Rectangle, Point> getFallbackTarget)
         {
             _uiControl      = uiControl;
             _getIconCenter  = getIconCenter;
+            _getFallbackTarget = getFallbackTarget;
             // El hilo de captura no se crea aqui: ApplyConfig lo arranca solo si AnimVentanas
             // esta activo, y lo detiene al desactivarlo.
         }
@@ -370,9 +408,9 @@ namespace MacDock
             lock (_lock)
             {
                 _cfg = cfg;
-                if (!NeedsForegroundSnapshot(cfg) && cfg.AnimVentanas) DropSnapshot();
+                if (!NeedsForegroundSnapshot(cfg)) DropSnapshot();
             }
-            if (cfg.AnimVentanas)
+            if (cfg.AnimVentanas && cfg.ClientAreaAnimation)
             {
                 StartCaptureThread();
                 // Sembrar el primer plano actual para no depender de un cambio de ventana.
@@ -382,7 +420,12 @@ namespace MacDock
                     _foreground = fg;
                     _fgEligible = false;
                     _fgRetries = 0;
-                    try { _fgEligible = EvaluateWindow(fg).Eligible; } catch { }
+                    try { _fgEligible = EvaluateWindow(fg).Eligible; }
+#if DEBUG
+                    catch (Exception ex) { Program.DebugFailure(ex); }
+#else
+                    catch { }
+#endif
                     if (_fgEligible) RequestCapture(fg);
                 }
                 WakeCapture();
@@ -417,7 +460,13 @@ namespace MacDock
 
         static bool NeedsForegroundSnapshot(WindowAnimationConfig cfg)
         {
-            return cfg.GenieEnabled || cfg.CerrarEnabled;
+            return cfg.ClientAreaAnimation && (cfg.GenieEnabled || cfg.CerrarEnabled);
+        }
+
+        static void Omitted(string effect, IntPtr hwnd, string reason)
+        {
+            if (_cfg.Diagnostico)
+                Program.Log("Anim: " + effect + " omitida hwnd=" + hwnd + " cls=" + N.ClassOf(hwnd) + " motivo=" + reason);
         }
 
         // -------------------------------------------------------------------------
@@ -431,17 +480,26 @@ namespace MacDock
                 var cfg = _cfg;
                 if (!cfg.AnimVentanas) return;
                 if (hwnd == IntPtr.Zero) return;
+                if (!cfg.ClientAreaAnimation)
+                {
+                    if (cfg.AbrirEnabled && (ev == 0x8002 || ev == 0x0017)) Omitted("apertura", hwnd, "ClientAreaAnimation=0");
+                    if (cfg.GenieEnabled && ev == 0x0016) Omitted("minimización", hwnd, "ClientAreaAnimation=0");
+                    if (cfg.CerrarEnabled && ev == 0x8003) Omitted("cierre", hwnd, "ClientAreaAnimation=0");
+                    return;
+                }
 
                 switch (ev)
                 {
                     // Apertura / restauracion
                     case 0x8002:   // EVENT_OBJECT_SHOW
                         CancelPendingClose(hwnd);          // reaparecer cancela un cierre pendiente
+                        if (!N.IsIconic(hwnd)) { lock (_lock) { _minimizeStart.Remove(hwnd); } }
                         if (cfg.AbrirEnabled) HandleShow(hwnd);
                         break;
                     case 0x0017:   // EVENT_SYSTEM_MINIMIZEEND (restaurar)
                         CancelPendingClose(hwnd);
-                        if (cfg.AbrirEnabled) HandleRestored(hwnd);
+                        lock (_lock) { _minimizeStart.Remove(hwnd); }
+                        if (cfg.AbrirEnabled) HandleShow(hwnd);
                         break;
 
                     // Minimizacion
@@ -449,11 +507,13 @@ namespace MacDock
                         // Registrar que esta ventana inicio minimizacion
                         lock (_lock) { _minimizeStart[hwnd] = DateTime.UtcNow; }
                         CancelPendingClose(hwnd);
+                        CancelOpen(hwnd);
                         if (cfg.GenieEnabled) HandleMinimize(hwnd);
                         break;
 
                     // Cierre / destruccion
                     case 0x8003:   // EVENT_OBJECT_HIDE
+                        CancelOpen(hwnd);
                         if (cfg.CerrarEnabled) HandleHide(hwnd);
                         break;
                     case 0x8001:   // EVENT_OBJECT_DESTROY
@@ -462,7 +522,8 @@ namespace MacDock
                     case 0x8000:   // EVENT_OBJECT_CREATE
                         // El HWND puede reutilizarse: una creacion invalida pendientes
                         CancelPendingClose(hwnd);
-                        BumpGen(hwnd);
+                        CancelOpen(hwnd);
+                        ForgetGeneration(hwnd);
                         break;
                 }
             }
@@ -480,11 +541,13 @@ namespace MacDock
             if (hwnd != IntPtr.Zero && NeedsForegroundSnapshot(_cfg))
             {
                 WinMeta m = null;
-                try { m = EvaluateWindow(hwnd); } catch { }
+                try { m = EvaluateWindow(hwnd); }
+#if DEBUG
+                catch (Exception ex) { Program.DebugFailure(ex); }
+#else
+                catch { }
+#endif
                 _fgEligible = m != null && m.Eligible;
-                if (_cfg.Diagnostico)
-                    Program.Log("Anim: primer plano hwnd=" + hwnd + " cls=" + N.ClassOf(hwnd) +
-                                " elegible=" + _fgEligible + " motivo=" + (m != null ? m.Reason : "?"));
                 if (_fgEligible) RequestCapture(hwnd);
             }
             WakeCapture();
@@ -576,7 +639,12 @@ namespace MacDock
                 if (target != IntPtr.Zero && active && !overlay)
                 {
                     bool ok = false;
-                    try { ok = CaptureWindow(target, gen); } catch { }
+                    try { ok = CaptureWindow(target, gen); }
+#if DEBUG
+                    catch (Exception ex) { Program.DebugFailure(ex); }
+#else
+                    catch { }
+#endif
                     if (gen == _captureGen && target == _foreground)
                     {
                         _lastCaptureAt = DateTime.UtcNow;
@@ -657,106 +725,87 @@ namespace MacDock
             WinMeta meta = EvaluateWindow(hwnd);
             if (!meta.Eligible) return false;
 
-            // Escalar si es mayor que el maximo
-            int w = bounds.Width, h = bounds.Height;
-            if (w > SNAP_MAX_W || h > SNAP_MAX_H)
-            {
-                float scale = Math.Min((float)SNAP_MAX_W / w, (float)SNAP_MAX_H / h);
-                w = Math.Max(1, (int)(w * scale));
-                h = Math.Max(1, (int)(h * scale));
-            }
-
-            Bitmap bmp = null;
-            bool ok = false;
-
-            // Intentar capturar desde el DC de pantalla con StretchBlt: escala la ventana
-            // completa al tamano w x h sin crear un bitmap intermedio a tamano completo.
-            try
-            {
-                IntPtr screenDc = N.GetDC(IntPtr.Zero);
-                if (screenDc != IntPtr.Zero)
-                {
-                    try
-                    {
-                        bmp = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
-                        using (var g = Graphics.FromImage(bmp))
-                        {
-                            IntPtr destDc = g.GetHdc();
-                            try
-                            {
-                                SetStretchBltMode(destDc, HALFTONE);
-                                ok = StretchBlt(destDc, 0, 0, w, h, screenDc, bounds.X, bounds.Y,
-                                                bounds.Width, bounds.Height, SRCCOPY);
-                            }
-                            finally { g.ReleaseHdc(destDc); }
-                        }
-                        if (!ok) { bmp.Dispose(); bmp = null; }
-                    }
-                    finally { N.ReleaseDC(IntPtr.Zero, screenDc); }
-                }
-            }
-            catch
-            {
-                if (bmp != null) { bmp.Dispose(); bmp = null; }
-                ok = false;
-            }
-
-            // Fallback: PrintWindow si CopyFromScreen falla
-            if (!ok)
-            {
-                try
-                {
-                    var tmp = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppPArgb);
-                    using (var g = Graphics.FromImage(tmp))
-                    {
-                        IntPtr hdc = g.GetHdc();
-                        bool pw = PrintWindow(hwnd, hdc, 2);  // PW_RENDERFULLCONTENT
-                        g.ReleaseHdc(hdc);
-                        if (pw)
-                        {
-                            if (w != bounds.Width || h != bounds.Height)
-                            {
-                                bmp = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
-                                using (var gs = Graphics.FromImage(bmp))
-                                {
-                                    gs.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                                    gs.DrawImage(tmp, 0, 0, w, h);
-                                }
-                                tmp.Dispose();
-                            }
-                            else { bmp = tmp; tmp = null; }
-                            ok = true;
-                        }
-                        else { tmp.Dispose(); }
-                    }
-                }
-                catch
-                {
-                    if (bmp != null) { bmp.Dispose(); bmp = null; }
-                }
-            }
-
-            if (!ok || bmp == null) return false;
-            if (LooksBlank(bmp)) { bmp.Dispose(); return false; }
-
+            Size size = CaptureSize(bounds.Size);
+            bool captured;
             lock (_lock)
             {
-                if (gen != _captureGen || !_cfg.AnimVentanas || !N.IsWindow(hwnd) || N.IsIconic(hwnd))
+                if (!CaptureStillValid(hwnd, gen)) return false;
+                IntPtr dc = _snapSurface.PrepareCapture(size, out _snapBmp);
+                captured = CaptureScreen(dc, size, bounds);
+                if (captured && !LooksBlank(_snapBmp) && CaptureStillValid(hwnd, gen))
+                    StampSnapshot(hwnd, pid, bounds, meta);
+                else
                 {
-                    bmp.Dispose();
-                    return false;
+                    DropSnapshot();
+                    captured = false;
                 }
-                DropSnapshot();
-                _snapHwnd   = hwnd;
-                _snapPid    = pid;
-                _snapBmp    = bmp;
-                _snapAt     = DateTime.UtcNow;
-                _snapBounds = new Rectangle(bounds.X, bounds.Y, bounds.Width, bounds.Height);
-                _snapGen    = GetGen(hwnd);
-                _snapMeta   = meta;
             }
-            if (_cfg.Diagnostico) Program.Log("Anim: captura hwnd=" + hwnd + " " + bounds.Width + "x" + bounds.Height);
+
+            // shortcut: PrintWindow necesita el tamaño real y puede bloquear, se omite si supera el límite del bitmap.
+            if (!captured && size == bounds.Size && CaptureStillValid(hwnd, gen))
+            {
+                var surface = new RenderSurface(true);
+                try
+                {
+                    Bitmap image;
+                    var dc = surface.PrepareCapture(size, out image);
+                    captured = dc != IntPtr.Zero && PrintWindow(hwnd, dc, 2) && GdiFlush();
+                    if (!captured || LooksBlank(image)) return false;
+                    lock (_lock)
+                    {
+                        if (!CaptureStillValid(hwnd, gen)) return false;
+                        DropSnapshot();
+                        _snapSurface = surface;
+                        surface = null;
+                        _snapBmp = image;
+                        StampSnapshot(hwnd, pid, bounds, meta);
+                    }
+                }
+                finally { if (surface != null) surface.Dispose(); }
+            }
+            if (!captured) return false;
+            NotifyCapture(hwnd);
             return true;
+        }
+
+        static Size CaptureSize(Size source)
+        {
+            double scale = Math.Min(1, Math.Min((double)SNAP_MAX_W / source.Width, (double)SNAP_MAX_H / source.Height));
+            return new Size(Math.Max(1, (int)(source.Width * scale)), Math.Max(1, (int)(source.Height * scale)));
+        }
+
+        static bool CaptureScreen(IntPtr dest, Size size, Rectangle bounds)
+        {
+            if (dest == IntPtr.Zero) return false;
+            IntPtr screen = N.GetDC(IntPtr.Zero);
+            if (screen == IntPtr.Zero) return false;
+            try
+            {
+                if (size == bounds.Size)
+                    return BitBlt(dest, 0, 0, size.Width, size.Height, screen, bounds.X, bounds.Y, SRCCOPY) && GdiFlush();
+                SetStretchBltMode(dest, HALFTONE);
+                return StretchBlt(dest, 0, 0, size.Width, size.Height, screen, bounds.X, bounds.Y,
+                    bounds.Width, bounds.Height, SRCCOPY) && GdiFlush();
+            }
+            catch (ExternalException) { return false; }
+            finally { N.ReleaseDC(IntPtr.Zero, screen); }
+        }
+
+        static bool CaptureStillValid(IntPtr hwnd, int gen)
+        {
+            return gen == _captureGen && _cfg.AnimVentanas && _cfg.ClientAreaAnimation &&
+                N.IsWindowVisible(hwnd) && !N.IsIconic(hwnd);
+        }
+
+        static void StampSnapshot(IntPtr hwnd, uint pid, Rectangle bounds, WinMeta meta)
+        {
+            _snapHwnd = hwnd;
+            _snapPid = pid;
+            _snapAt = Stopwatch.GetTimestamp();
+            _snapBounds = bounds;
+            _snapGen = GetGen(hwnd);
+            _snapMeta = meta;
+            _snapMaximized = N.IsZoomed(hwnd);
         }
 
         // Rechaza capturas totalmente negras (PrintWindow en apps aceleradas por GPU,
@@ -788,41 +837,71 @@ namespace MacDock
             return g;
         }
 
-        static void BumpGen(IntPtr hwnd)
+        static void ForgetGeneration(IntPtr hwnd)
         {
-            lock (_lock) { _generations[hwnd] = ++_genCounter; }
+            lock (_lock) { _generations.Remove(hwnd); }
         }
 
         static void DropSnapshot()
         {
-            if (_snapBmp != null) { try { _snapBmp.Dispose(); } catch { } _snapBmp = null; }
-            _snapHwnd = IntPtr.Zero; _snapAt = DateTime.MinValue;
+            _snapSurface.Dispose();
+            _snapBmp = null;
+            _snapHwnd = IntPtr.Zero; _snapAt = 0;
         }
 
-        // Obtiene una copia del snapshot valida para el HWND dado (dentro del tiempo maximo)
-        static Bitmap CloneSnapshot(IntPtr hwnd, out Rectangle bounds, out uint pid, out long gen, out WinMeta meta)
+        static bool SnapshotSizeMatches(IntPtr hwnd)
         {
-            bounds = Rectangle.Empty; pid = 0; gen = 0; meta = null;
+            if (!N.IsIconic(hwnd)) return GetWindowBounds(hwnd).Size == _snapBounds.Size;
+            var placement = new WindowPlacement { Length = Marshal.SizeOf(typeof(WindowPlacement)) };
+            if (!GetWindowPlacement(hwnd, ref placement)) return false;
+            const int restoreToMaximized = 2;
+            if ((placement.Flags & restoreToMaximized) != 0) return _snapMaximized;
+            return !_snapMaximized && placement.Normal.right - placement.Normal.left == _snapBounds.Width &&
+                placement.Normal.bottom - placement.Normal.top == _snapBounds.Height;
+        }
+
+        static Bitmap CloneSnapshot(IntPtr hwnd, long since, out Rectangle bounds, out uint pid, out long gen, out string reason)
+        {
+            bounds = Rectangle.Empty; pid = 0; gen = 0;
             lock (_lock)
             {
-                if (_snapHwnd != hwnd || _snapBmp == null) return null;
-                if ((DateTime.UtcNow - _snapAt).TotalMilliseconds > SNAP_MAX_AGE_MS) return null;
+                reason = "sin-captura";
+                if (_snapHwnd != hwnd || _snapBmp == null || _snapAt < since ||
+                    Stopwatch.GetTimestamp() - _snapAt > SNAP_MAX_AGE_MS * Stopwatch.Frequency / 1000) return null;
+                if (_snapMeta == null || !_snapMeta.Eligible)
+                {
+                    reason = "no-elegible";
+                    return null;
+                }
+                if (GetGen(hwnd) != _snapGen) return null;
+                uint livePid;
+                if (N.GetWindowThreadProcessId(hwnd, out livePid) != 0)
+                {
+                    if (livePid != _snapPid) return null;
+                    if (!SnapshotSizeMatches(hwnd))
+                    {
+                        reason = "captura-de-otro-tamaño";
+                        return null;
+                    }
+                }
+                Bitmap copy = null;
                 try
                 {
+                    // El DIB de captura puede liberarse en DESTROY mientras el overlay sigue dibujando.
+                    copy = new Bitmap(_snapBmp.Width, _snapBmp.Height, PixelFormat.Format24bppRgb);
+                    using (var g = Graphics.FromImage(copy))
+                        g.DrawImageUnscaled(_snapBmp, 0, 0);
                     bounds = _snapBounds;
                     pid    = _snapPid;
                     gen    = _snapGen;
-                    meta   = _snapMeta;
-                    return (Bitmap)_snapBmp.Clone();
+                    return copy;
                 }
-                catch { return null; }
+                catch
+                {
+                    if (copy != null) copy.Dispose();
+                    return null;
+                }
             }
-        }
-
-        static Bitmap CloneSnapshot(IntPtr hwnd, out Rectangle bounds)
-        {
-            uint pid; long gen; WinMeta meta;
-            return CloneSnapshot(hwnd, out bounds, out pid, out gen, out meta);
         }
 
         // -------------------------------------------------------------------------
@@ -830,63 +909,69 @@ namespace MacDock
         // -------------------------------------------------------------------------
         static void HandleShow(IntPtr hwnd)
         {
-            if (!_cfg.AbrirEnabled) return;
-            // Descartar eventos de ventanas del sistema, propios del dock, etc.
-            if (!IsAnimatableWindow(hwnd)) return;
-            // No duplicar con una animacion de restauracion (MINIMIZEEND)
             if (AlreadyAnimating(hwnd)) return;
-            if (_active.Count >= MAX_CONCURRENT) return;
-
-            // Solicitar captura en segundo plano
-            uint pid;
-            N.GetWindowThreadProcessId(hwnd, out pid);
+            lock (_lock) { if (_pendingOpen.ContainsKey(hwnd)) return; }
+            var meta = EvaluateWindow(hwnd);
+            if (!meta.Eligible) { Omitted("apertura", hwnd, "no-elegible:" + meta.Reason); return; }
+            if (!HasAnimationSlot("apertura", hwnd)) return;
+            var request = new PendingOpen { Gen = GetOrBumpGen(hwnd), Started = Stopwatch.GetTimestamp() };
+            N.GetWindowThreadProcessId(hwnd, out request.Pid);
+            lock (_lock) { _pendingOpen.Add(hwnd, request); }
+            request.Timer = ScheduleOnce(OPEN_WAIT_MS, () => CompleteOpen(hwnd, request));
             RequestCapture(hwnd);
-
-            // Esperar brevemente la captura antes de crear el overlay (maximo ~80ms sin bloquear UI)
-            // Lo hacemos diferido: programamos la animacion tras un pequeno retardo
-            var uiCtl = _uiControl;
-            if (uiCtl == null || uiCtl.IsDisposed) return;
-
-            var hwndCopy = hwnd;
-            var pidCopy  = pid;
-            ScheduleOnce(60, () => LaunchOpenAnim(hwndCopy, pidCopy));
         }
 
-        static void HandleRestored(IntPtr hwnd)
+        static void NotifyCapture(IntPtr hwnd)
         {
-            if (!_cfg.AnimVentanas) return;
-            if (!IsAnimatableWindow(hwnd)) return;
-            if (AlreadyAnimating(hwnd)) return;
-            if (_active.Count >= MAX_CONCURRENT) return;
-
-            uint pid;
-            N.GetWindowThreadProcessId(hwnd, out pid);
-            RequestCapture(hwnd);
-
-            var uiCtl = _uiControl;
-            if (uiCtl == null || uiCtl.IsDisposed) return;
-            var hwndCopy = hwnd; var pidCopy = pid;
-            ScheduleOnce(60, () => LaunchOpenAnim(hwndCopy, pidCopy));
+            PendingOpen request;
+            lock (_lock)
+            {
+                if (!_pendingOpen.TryGetValue(hwnd, out request) || _snapHwnd != hwnd ||
+                    _snapGen != request.Gen || _snapAt < request.Started || request.Posted) return;
+                request.Posted = true;
+            }
+            try { _uiControl.BeginInvoke(new Action(() => CompleteOpen(hwnd, request))); }
+            catch (InvalidOperationException) { }
         }
 
-        static void LaunchOpenAnim(IntPtr hwnd, uint pid)
+        static void CancelOpen(IntPtr hwnd)
+        {
+            PendingOpen request;
+            lock (_lock)
+            {
+                if (!_pendingOpen.TryGetValue(hwnd, out request)) return;
+                _pendingOpen.Remove(hwnd);
+            }
+            if (_deferredTimers.Remove(request.Timer)) request.Timer.Dispose();
+        }
+
+        static void CompleteOpen(IntPtr hwnd, PendingOpen request)
+        {
+            lock (_lock)
+            {
+                PendingOpen current;
+                if (!_pendingOpen.TryGetValue(hwnd, out current) || current != request) return;
+            }
+            CancelOpen(hwnd);
+            if (!_cfg.AbrirEnabled || !_cfg.ClientAreaAnimation || AlreadyAnimating(hwnd)) return;
+            if (!HasAnimationSlot("apertura", hwnd)) return;
+            if (!N.IsWindowVisible(hwnd) || N.IsIconic(hwnd) || GetOrBumpGen(hwnd) != request.Gen)
+            { Omitted("apertura", hwnd, "no-elegible"); return; }
+            if (Stopwatch.GetTimestamp() - request.Started > OPEN_WAIT_MS * Stopwatch.Frequency / 1000)
+            { Omitted("apertura", hwnd, "sin-captura-en-120ms"); return; }
+
+            Rectangle snapBounds; uint pid; long gen; string reason;
+            Bitmap snap = CloneSnapshot(hwnd, request.Started, out snapBounds, out pid, out gen, out reason);
+            if (snap == null) { Omitted("apertura", hwnd, reason); return; }
+            if (pid != request.Pid || gen != request.Gen)
+            { snap.Dispose(); Omitted("apertura", hwnd, "no-elegible"); return; }
+            LaunchOpenAnim(hwnd, pid, gen, snap, GetWindowBounds(hwnd));
+        }
+
+        static void LaunchOpenAnim(IntPtr hwnd, uint pid, long gen, Bitmap snap, Rectangle origBounds)
         {
             try
             {
-                if (!_cfg.AbrirEnabled) return;
-                if (!N.IsWindow(hwnd) || !N.IsWindowVisible(hwnd)) return;
-                if (AlreadyAnimating(hwnd)) return;
-                if (_active.Count >= MAX_CONCURRENT) return;
-
-                // Obtener limites reales
-                Rectangle origBounds = GetWindowBounds(hwnd);
-                if (origBounds.Width < 10 || origBounds.Height < 10) return;
-
-                // Sin captura valida no hay animacion: un lienzo opaco produciria un
-                // rectangulo negro sobre la ventana real.
-                Rectangle snapBounds;
-                Bitmap snap = CloneSnapshot(hwnd, out snapBounds);
-                if (snap == null) return;
 
                 // Crear overlay
                 AnimOverlay overlay;
@@ -899,7 +984,7 @@ namespace MacDock
                 {
                     Hwnd       = hwnd,
                     Pid        = pid,
-                    Generation = GetOrBumpGen(hwnd),
+                    Generation = gen,
                     Kind       = AnimKind.Open,
                     Clock      = Stopwatch.StartNew(),
                     OrigBounds = origBounds,
@@ -917,46 +1002,48 @@ namespace MacDock
 
         static void HandleMinimize(IntPtr hwnd)
         {
-            if (!_cfg.GenieEnabled) return;
-            if (_cfg.Diagnostico) Program.Log("Anim: MINIMIZESTART hwnd=" + hwnd + " cls=" + N.ClassOf(hwnd));
             if (AlreadyAnimating(hwnd)) return;
-            if (_active.Count >= MAX_CONCURRENT) return;
+            if (!HasAnimationSlot("minimización", hwnd)) return;
 
-            // La ventana ya esta minimizada cuando llega MINIMIZESTART: no se puede volver a
-            // consultar su visibilidad. Se usan la copia y los metadatos tomados al capturarla.
-            Rectangle snapBounds; uint pid; long gen; WinMeta meta;
-            Bitmap snap = CloneSnapshot(hwnd, out snapBounds, out pid, out gen, out meta);
-            if (snap == null) { if (_cfg.Diagnostico) Program.Log("Anim: genie sin snapshot valido (hwnd=" + hwnd + ")"); return; }
-            if (meta == null || !meta.Eligible) { snap.Dispose(); if (_cfg.Diagnostico) Program.Log("Anim: genie descartado (no elegible)"); return; }
+            Rectangle snapBounds; uint pid; long gen; string reason;
+            Bitmap snap = CloneSnapshot(hwnd, 0, out snapBounds, out pid, out gen, out reason);
+            if (snap == null) { Omitted("minimización", hwnd, reason); return; }
 
             // Buscar el icono de destino en el dock
             Point? iconCenter = null;
             if (_getIconCenter != null)
             {
-                try { iconCenter = _getIconCenter(hwnd, pid); } catch { }
+                try { iconCenter = _getIconCenter(hwnd, pid); }
+#if DEBUG
+                catch (Exception ex) { Program.DebugFailure(ex); }
+#else
+                catch { }
+#endif
             }
-            if (!iconCenter.HasValue) { snap.Dispose(); return; }
-
-            // Obtener limites originales de la ventana
-            Rectangle origBounds = snapBounds;
-            if (origBounds.Width < 10) { snap.Dispose(); return; }
+            bool fallback = !iconCenter.HasValue;
+            if (fallback && _cfg.Diagnostico)
+                Program.Log("Anim: minimización hwnd=" + hwnd + " cls=" + N.ClassOf(hwnd) + " motivo=sin-icono; escala-y-fundido");
+            Point target;
+            try { target = iconCenter ?? _getFallbackTarget(snapBounds); }
+            catch { snap.Dispose(); Omitted("minimización", hwnd, "sin-destino"); return; }
 
             AnimOverlay overlay;
             try { overlay = new AnimOverlay(); }
             catch { snap.Dispose(); return; }
 
-            overlay.Bounds = origBounds;
+            overlay.Bounds = snapBounds;
 
             var st = new AnimState
             {
                 Hwnd        = hwnd,
                 Pid         = pid,
-                Generation  = GetOrBumpGen(hwnd),
+                Generation  = gen,
                 Kind        = AnimKind.Genie,
                 GenieDurationMs = _cfg.GenieDurationMs,
                 Clock       = Stopwatch.StartNew(),
-                OrigBounds  = origBounds,
-                GenieTarget = iconCenter.Value,
+                OrigBounds  = snapBounds,
+                GenieTarget = target,
+                GenieFallback = fallback,
                 Overlay     = overlay,
                 Snapshot    = snap
             };
@@ -967,6 +1054,13 @@ namespace MacDock
             EnsureTimer();
         }
 
+        static bool HasAnimationSlot(string effect, IntPtr hwnd)
+        {
+            if (_active.Count + _pendingClose.Count < MAX_CONCURRENT) return true;
+            Omitted(effect, hwnd, "límite-de-2");
+            return false;
+        }
+
         // La ventana se ha ocultado. No se puede volver a consultar su visibilidad: se toma
         // una copia del ultimo snapshot de ese mismo HWND y se guarda como cierre pendiente.
         static void HandleHide(IntPtr hwnd)
@@ -975,9 +1069,11 @@ namespace MacDock
             if (WasRecentlyMinimized(hwnd)) return;       // es Genie, no cierre
             if (AlreadyAnimating(hwnd)) return;
             if (AlreadyPendingClose(hwnd)) return;
+            if (!HasAnimationSlot("cierre", hwnd)) return;
 
-            PendingClose pc = MakePendingClose(hwnd, true);
-            if (pc == null) { if (_cfg.Diagnostico) Program.Log("Anim: HIDE sin copia valida hwnd=" + hwnd); return; }                        // sin captura valida: sin animacion
+            string reason;
+            PendingClose pc = MakePendingClose(hwnd, true, out reason);
+            if (pc == null) { Omitted("cierre", hwnd, reason); return; }
 
             // Mostrar ya la copia a opacidad completa: la ventana real acaba de desaparecer y
             // el overlay ocupa su lugar sin dejar un hueco visible mientras se confirma.
@@ -995,6 +1091,7 @@ namespace MacDock
 
         static void HandleDestroy(IntPtr hwnd)
         {
+            CancelOpen(hwnd);
             // Cancelar animaciones de apertura/genie de esta ventana, pero no un cierre ya
             // en curso (es justo lo que queremos conservar).
             CancelAnimOf(hwnd, true);
@@ -1003,13 +1100,14 @@ namespace MacDock
             if (!pending && _cfg.CerrarEnabled && !WasRecentlyMinimized(hwnd))
             {
                 // Destruccion sin HIDE previo: tambien cuenta como posible cierre.
-                PendingClose pc = MakePendingClose(hwnd, false);
+                string reason;
+                PendingClose pc = MakePendingClose(hwnd, false, out reason);
                 if (pc != null) { lock (_lock) { _pendingClose[hwnd] = pc; } pending = true; }
             }
             if (pending) ConfirmClose(hwnd, true);
 
             // El HWND puede reutilizarse: nueva generacion para la proxima ventana.
-            BumpGen(hwnd);
+            ForgetGeneration(hwnd);
             lock (_lock) { _minimizeStart.Remove(hwnd); }
             lock (_lock) { if (_snapHwnd == hwnd) DropSnapshot(); }
         }
@@ -1017,12 +1115,11 @@ namespace MacDock
         // Crea una copia independiente del snapshot para clasificarlo como cierre. No exige
         // que la ventana siga visible (en HIDE/DESTROY ya no lo esta): usa los metadatos de
         // elegibilidad guardados al capturar y comprueba HWND, generacion y antiguedad.
-        static PendingClose MakePendingClose(IntPtr hwnd, bool fromHide)
+        static PendingClose MakePendingClose(IntPtr hwnd, bool fromHide, out string reason)
         {
-            Rectangle bounds; uint pid; long gen; WinMeta meta;
-            Bitmap copy = CloneSnapshot(hwnd, out bounds, out pid, out gen, out meta);
+            Rectangle bounds; uint pid; long gen;
+            Bitmap copy = CloneSnapshot(hwnd, 0, out bounds, out pid, out gen, out reason);
             if (copy == null) return null;
-            if (meta == null || !meta.Eligible) { copy.Dispose(); return null; }
             return new PendingClose
             {
                 Hwnd     = hwnd,
@@ -1055,7 +1152,7 @@ namespace MacDock
                 if (N.IsWindow(hwnd) && (!destroyed || N.IsWindowVisible(hwnd))) animate = false;
                 // HWND reutilizado: la generacion ya no coincide.
                 if (!destroyed && GetGen(hwnd) != pc.Gen) animate = false;
-                if (_active.Count >= MAX_CONCURRENT) animate = false;
+                if (animate && !HasAnimationSlot("cierre", hwnd)) return;
 
                 if (_cfg.Diagnostico) Program.Log("Anim: confirmar cierre hwnd=" + hwnd + " destroy=" + destroyed + " animar=" + animate);
                 if (animate) StartCloseAnim(pc);
@@ -1174,7 +1271,7 @@ namespace MacDock
             _timer.Start();
         }
 
-        static void ScheduleOnce(int interval, Action action)
+        static System.Windows.Forms.Timer ScheduleOnce(int interval, Action action)
         {
             var timer = new System.Windows.Forms.Timer { Interval = interval };
             _deferredTimers.Add(timer);
@@ -1185,6 +1282,7 @@ namespace MacDock
                 action();
             };
             timer.Start();
+            return timer;
         }
 
         static void OnTick(object sender, EventArgs e)
@@ -1236,55 +1334,41 @@ namespace MacDock
         // ---- Apertura Scale ----
         static void TickOpen(AnimState st, double elapsed)
         {
-            if (elapsed >= DUR_OPEN) { st.Finished = true; return; }
+            if (elapsed >= AnimationShape.OpenDuration) { st.Finished = true; return; }
             if (st.Overlay == null || st.Overlay.IsDisposed) { st.Finished = true; return; }
             if (st.Snapshot == null) { st.Finished = true; return; }
 
-            float t = (float)(elapsed / DUR_OPEN);
-            float ease = EaseOut(t);
-
-            float scale = OPEN_SCALE_START + (1f - OPEN_SCALE_START) * ease;
-            byte  alpha = (byte)(OPEN_ALPHA_START + (255 - OPEN_ALPHA_START) * ease);
+            float t = (float)(elapsed / AnimationShape.OpenDuration);
+            float scale = AnimationShape.ScaleAt(true, t);
+            byte alpha = AnimationShape.AlphaAt(true, t);
 
             Rectangle orig = st.OrigBounds;
-            int w = Math.Max(1, (int)(orig.Width  * scale));
-            int h = Math.Max(1, (int)(orig.Height * scale));
-            int x = (orig.Width  - w) / 2;
-            int y = (orig.Height - h) / 2;
-
             // El overlay conserva el tamano original: el escalado se dibuja centrado
             // sobre un lienzo reutilizable con margenes transparentes.
-            Bitmap frame = st.BeginFrame(orig.Width, orig.Height);
+            var frame = st.Overlay.BeginFrame(orig);
             if (frame == null) { st.Finished = true; return; }
 
-            st.FrameG.DrawImage(st.Snapshot, new Rectangle(x, y, w, h));
-            st.Overlay.UpdateFrame(frame, orig, alpha);
+            frame.DrawImage(st.Snapshot, AnimationShape.Scale(orig, scale));
+            if (!st.Overlay.Present(orig, alpha)) st.Finished = true;
         }
 
         // ---- Cierre Scale + Fade ----
         static void TickClose(AnimState st, double elapsed)
         {
-            if (elapsed >= DUR_CLOSE) { st.Finished = true; return; }
+            if (elapsed >= AnimationShape.CloseDuration) { st.Finished = true; return; }
             if (st.Overlay == null || st.Overlay.IsDisposed) { st.Finished = true; return; }
             if (st.Snapshot == null) { st.Finished = true; return; }
 
-            float t    = (float)(elapsed / DUR_CLOSE);
-            float ease = EaseOut(t);
-
-            float scale = 1f - (1f - CLOSE_SCALE_END) * ease;
-            byte  alpha = (byte)(255 * (1f - ease));
+            float t = (float)(elapsed / AnimationShape.CloseDuration);
+            float scale = AnimationShape.ScaleAt(false, t);
+            byte alpha = AnimationShape.AlphaAt(false, t);
 
             Rectangle orig = st.OrigBounds;
-            int w = Math.Max(1, (int)(orig.Width  * scale));
-            int h = Math.Max(1, (int)(orig.Height * scale));
-            int x = (orig.Width  - w) / 2;
-            int y = (orig.Height - h) / 2;
-
-            Bitmap frame = st.BeginFrame(orig.Width, orig.Height);
+            var frame = st.Overlay.BeginFrame(orig);
             if (frame == null) { st.Finished = true; return; }
 
-            st.FrameG.DrawImage(st.Snapshot, new Rectangle(x, y, w, h));
-            st.Overlay.UpdateFrame(frame, orig, alpha);
+            frame.DrawImage(st.Snapshot, AnimationShape.Scale(orig, scale));
+            if (!st.Overlay.Present(orig, alpha)) st.Finished = true;
         }
 
         // ---- Minimizacion Genie ----
@@ -1301,23 +1385,41 @@ namespace MacDock
             if (st.Snapshot == null) { st.Finished = true; return; }
 
             float t    = (float)(elapsed / st.GenieDurationMs);
-            float ease = EaseInOut(t);
+            float ease = AnimationShape.EaseInOut(t);
 
             byte alpha = t < 0.8f ? (byte)255 : (byte)(255 * (1f - (t - 0.8f) / 0.2f));
 
             Rectangle orig = st.OrigBounds;
             Point dest     = st.GenieTarget;
 
-            // Dimensiones del frame de salida: igual que el original para que el overlay cubra
-            int fw = orig.Width;
-            int fh = orig.Height;
+            if (st.GenieFallback)
+            {
+                TickGenieFallback(st, orig, dest, ease);
+                return;
+            }
 
-            Bitmap frame = st.BeginFrame(fw, fh);
+            var frame = st.Overlay.BeginFrame(orig);
             if (frame == null) { st.Finished = true; return; }
-            if (!RenderGenie(st.FrameG, st.Snapshot, fw, fh, orig, dest, ease))
+            if (!RenderGenie(frame, st.Snapshot, orig, dest, ease, Point.Empty))
             { st.Finished = true; return; }
 
-            st.Overlay.UpdateFrame(frame, orig, alpha);
+            if (!st.Overlay.Present(orig, alpha)) st.Finished = true;
+        }
+
+        static void TickGenieFallback(AnimState st, Rectangle orig, Point dest, float progress)
+        {
+            var screen = Screen.FromRectangle(orig).Bounds;
+            dest.X = Math.Max(screen.Left, Math.Min(screen.Right - 1, dest.X));
+            dest.Y = Math.Max(screen.Top, Math.Min(screen.Bottom - 1, dest.Y));
+            var canvas = Rectangle.Union(orig, new Rectangle(dest, new Size(1, 1)));
+            var frame = st.Overlay.BeginFrame(canvas);
+            if (frame == null) { st.Finished = true; return; }
+            float scale = 1f - .9f * progress;
+            float w = orig.Width * scale, h = orig.Height * scale;
+            float x = (orig.Left + orig.Width / 2f) * (1 - progress) + dest.X * progress;
+            float y = (orig.Top + orig.Height / 2f) * (1 - progress) + dest.Y * progress;
+            frame.DrawImage(st.Snapshot, new RectangleF(x - canvas.Left - w / 2f, y - canvas.Top - h / 2f, w, h));
+            if (!st.Overlay.Present(canvas, (byte)(255 * (1 - progress)))) st.Finished = true;
         }
 
         // -------------------------------------------------------------------------
@@ -1325,55 +1427,22 @@ namespace MacDock
         // -------------------------------------------------------------------------
         // Render de la deformacion Genie con malla de segmentos horizontales.
         // Cada segmento se deforma hacia el punto de destino (iconCenter).
-        static bool RenderGenie(Graphics g, Bitmap src, int fw, int fh, Rectangle orig, Point dest, float ease)
+        internal static bool RenderGenie(Graphics g, Bitmap src, Rectangle orig, Point dest, float ease, Point offset)
         {
-            if (g == null || src == null || fw <= 0 || fh <= 0) return false;
+            if (g == null || src == null || orig.Width <= 0 || orig.Height <= 0) return false;
             try
             {
                 // Centro del icono en coordenadas relativas al overlay
-                float cx = dest.X - orig.X;
-                float cy = dest.Y - orig.Y;
-
-                // Anchura del haz en el icono: ~la anchura del icono (60 px aprox)
-                float destW = 60f;
-
+                var target = new Point(dest.X - orig.X, dest.Y - orig.Y);
                 int seg = GENIE_SEGMENTS;
                 float segH = (float)src.Height / seg;
-                float dstSegH = (float)fh / seg;
 
                 for (int i = 0; i < seg; i++)
                 {
-                    // Progreso de este segmento: los inferiores se contraen antes
-                    float segProgress = ease + (1f - ease) * ((float)i / seg);
-                    if (segProgress > 1f) segProgress = 1f;
-
-                    // Rectangulo fuente en el bitmap original
-                    var srcRect = new RectangleF(
-                        0, i * segH,
-                        src.Width, segH);
-
-                    // Rectangulo destino sin deformar
-                    float dstY0 = i * dstSegH;
-                    float dstY1 = dstY0 + dstSegH;
-
-                    // Anchura actual del segmento: se contrae hacia el destino
-                    float curW = fw * (1f - segProgress) + destW * segProgress;
-                    float curX = cx - curW / 2f;
-
-                    // Desplazamiento vertical hacia el icono
-                    float curY0 = dstY0 * (1f - segProgress) + cy * segProgress;
-                    float curY1 = dstY1 * (1f - segProgress) + cy * segProgress;
-
-                    if (curW < 1f) curW = 1f;
-                    if (curY1 <= curY0) curY1 = curY0 + 1f;
-
-                    var dstRect = new RectangleF(curX, curY0, curW, curY1 - curY0);
-
-                    // Dibujar segmento
-                    g.DrawImage(src,
-                        dstRect,
-                        srcRect,
-                        GraphicsUnit.Pixel);
+                    var srcRect = new RectangleF(0, i * segH, src.Width, segH);
+                    var strip = AnimationShape.GenieSegment(orig.Width, orig.Height, target, i, seg, ease);
+                    strip.Offset(offset.X, offset.Y);
+                    g.DrawImage(src, strip, srcRect, GraphicsUnit.Pixel);
                 }
                 return true;
             }
@@ -1381,29 +1450,8 @@ namespace MacDock
         }
 
         // -------------------------------------------------------------------------
-        // Curvas de suavizado
-        // -------------------------------------------------------------------------
-        static float EaseOut(float t)
-        {
-            // Ease-out cuadratico: 1 - (1-t)^2
-            float u = 1f - t;
-            return 1f - u * u;
-        }
-
-        static float EaseInOut(float t)
-        {
-            // Ease-in-out seno
-            return (float)(0.5 - 0.5 * Math.Cos(Math.PI * t));
-        }
-
-        // -------------------------------------------------------------------------
         // Utilidades de ventana
         // -------------------------------------------------------------------------
-        static bool IsAnimatableWindow(IntPtr hwnd)
-        {
-            return EvaluateWindow(hwnd).Eligible;
-        }
-
         // Evalua si una ventana normal puede animarse. No toca GDI ni captura nada.
         // Requiere: nivel superior, visible, con marco (WS_CAPTION), sin dueno, sin
         // estilos de herramienta/click-through, PID y ruta reales, no cloaked, dentro
@@ -1429,16 +1477,25 @@ namespace MacDock
             meta.HasCaption = (style & WS_CAPTION) == WS_CAPTION;
             meta.Popup      = (style & WS_POPUP) != 0 && !meta.HasCaption;
             if (!meta.HasCaption) { meta.Reason = "sin-caption"; return meta; }    // menus, splash, tooltips
-            if (meta.Popup) { meta.Reason = "popup"; return meta; }
             if (N.GetWindow(hwnd, 4) != IntPtr.Zero) { meta.HasOwner = true; meta.Reason = "con-dueno"; return meta; }  // GW_OWNER
 
             uint pid;
             N.GetWindowThreadProcessId(hwnd, out pid);
             if (pid == 0) { meta.Reason = "sin-pid"; return meta; }
-            if (pid == _myPid) { meta.Reason = "propia"; return meta; }
+#if A1_TEST
+            if (hwnd != _testWindow)
+#endif
+            {
+                if (pid == _myPid) { meta.Reason = "propia"; return meta; }
+            }
             string path = N.ProcessPath(pid);
             if (path == "") { meta.Reason = "sin-ruta"; return meta; }
-            if (path.EndsWith("\\MacDock.exe", StringComparison.OrdinalIgnoreCase)) { meta.Reason = "macdock"; return meta; }
+#if A1_TEST
+            if (hwnd != _testWindow)
+#endif
+            {
+                if (path.EndsWith("\\MacDock.exe", StringComparison.OrdinalIgnoreCase)) { meta.Reason = "macdock"; return meta; }
+            }
 
             int cloaked = 0;
             DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out cloaked, sizeof(int));
@@ -1542,6 +1599,7 @@ namespace MacDock
             {
                 active = new List<AnimState>(_active);
                 _active.Clear();
+                _pendingOpen.Clear();
             }
             foreach (var st in active) st.Dispose();
             List<IntPtr> pending;

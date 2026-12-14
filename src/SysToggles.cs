@@ -8,6 +8,202 @@ using Microsoft.Win32;
 
 namespace MacDock
 {
+    static class SavedWifi
+    {
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct InterfaceInfo
+        {
+            public Guid Id;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string Description;
+            public int State;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct AvailableNetwork
+        {
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string Profile;
+            public uint SsidLength;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 32)] public byte[] Ssid;
+            public int BssType;
+            public uint Bssids, Connectable, Reason, PhyCount;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 8)] public uint[] PhyTypes;
+            public uint MorePhy, Signal, Security, Auth, Cipher;
+            public uint Flags;
+            public uint Reserved;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct Notification
+        {
+            public uint Source, Code;
+            public Guid Interface;
+            public uint DataSize;
+            public IntPtr Data;
+        }
+
+        delegate void NotificationCallback(ref Notification data, IntPtr context);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct Connection
+        {
+            public int Mode;
+            [MarshalAs(UnmanagedType.LPWStr)] public string Profile;
+            public IntPtr Ssid, BssidList;
+            public int BssType;
+            public uint Flags;
+        }
+
+        [DllImport("wlanapi.dll")] static extern uint WlanOpenHandle(uint version, IntPtr reserved, out uint negotiated, out IntPtr handle);
+        [DllImport("wlanapi.dll")] static extern uint WlanCloseHandle(IntPtr handle, IntPtr reserved);
+        [DllImport("wlanapi.dll")] static extern uint WlanEnumInterfaces(IntPtr handle, IntPtr reserved, out IntPtr list);
+        [DllImport("wlanapi.dll")] static extern uint WlanRegisterNotification(IntPtr handle, uint source, int ignoreDuplicate,
+            NotificationCallback callback, IntPtr context, IntPtr reserved, out uint previous);
+        [DllImport("wlanapi.dll")] static extern uint WlanScan(IntPtr handle, ref Guid id, IntPtr ssid, IntPtr data, IntPtr reserved);
+        [DllImport("wlanapi.dll")] static extern uint WlanGetAvailableNetworkList(IntPtr handle, ref Guid id, uint flags,
+            IntPtr reserved, out IntPtr list);
+        [DllImport("wlanapi.dll")] static extern void WlanFreeMemory(IntPtr data);
+        [DllImport("wlanapi.dll")] static extern uint WlanConnect(IntPtr handle, ref Guid id, ref Connection connection, IntPtr reserved);
+
+        internal sealed class Profile
+        {
+            internal Guid Adapter;
+            internal string Name, ProfileName;
+            internal uint Signal;
+            internal bool Connected;
+        }
+
+        static void Check(uint result)
+        {
+            if (result != 0) throw new System.ComponentModel.Win32Exception(unchecked((int)result));
+        }
+
+        internal static List<Profile> Read(System.Threading.CancellationToken token, Action<string, uint> diagnostic = null)
+        {
+            var result = new Dictionary<string, Profile>(StringComparer.Ordinal);
+            if (token.IsCancellationRequested) return new List<Profile>();
+            IntPtr handle = IntPtr.Zero, interfaces = IntPtr.Zero;
+            var completed = new Dictionary<Guid, uint>();
+            NotificationCallback notify = (ref Notification data, IntPtr _) =>
+            {
+                if (data.Source != 8 || (data.Code != 7 && data.Code != 8)) return;
+                uint status = data.Code == 7 ? 0u : data.DataSize >= 4 && data.Data != IntPtr.Zero
+                    ? unchecked((uint)Marshal.ReadInt32(data.Data)) : 1u;
+                lock (completed) completed[data.Interface] = status;
+            };
+            uint previous;
+            bool registered = false;
+            try
+            {
+                uint negotiated;
+                Check(Trace(diagnostic, "WlanOpenHandle", WlanOpenHandle(2, IntPtr.Zero, out negotiated, out handle)));
+                Check(Trace(diagnostic, "WlanEnumInterfaces", WlanEnumInterfaces(handle, IntPtr.Zero, out interfaces)));
+                if (interfaces == IntPtr.Zero) return new List<Profile>();
+                int count = Math.Min(64, Marshal.ReadInt32(interfaces));
+                int stride = Marshal.SizeOf(typeof(InterfaceInfo));
+                Check(Trace(diagnostic, "WlanRegisterNotification", WlanRegisterNotification(handle, 8, 0, notify,
+                    IntPtr.Zero, IntPtr.Zero, out previous)));
+                registered = true;
+                var pending = new List<Guid>();
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                for (int i = 0; i < count && !token.IsCancellationRequested; i++)
+                {
+                    var item = (InterfaceInfo)Marshal.PtrToStructure(IntPtr.Add(interfaces, 8 + i * stride), typeof(InterfaceInfo));
+                    uint scan = Trace(diagnostic, "WlanScan", WlanScan(handle, ref item.Id, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero));
+                    if (scan == 5) Check(scan);
+                    if (scan == 0) pending.Add(item.Id);
+                }
+                foreach (var id in pending)
+                {
+                    uint status = 1460;
+                    while (!token.IsCancellationRequested && clock.ElapsedMilliseconds < 4000)
+                    {
+                        lock (completed) { if (completed.TryGetValue(id, out status)) break; }
+                        status = 1460;
+                        System.Threading.Thread.Sleep(50);
+                    }
+                    Trace(diagnostic, "WLAN_NOTIFICATION_ACM_SCAN", status);
+                    if (status == 5) Check(status);
+                }
+                for (int i = 0; i < count && !token.IsCancellationRequested; i++)
+                {
+                    var item = (InterfaceInfo)Marshal.PtrToStructure(IntPtr.Add(interfaces, 8 + i * stride), typeof(InterfaceInfo));
+                    IntPtr networks = IntPtr.Zero;
+                    try
+                    {
+                        uint error = Trace(diagnostic, "WlanGetAvailableNetworkList",
+                            WlanGetAvailableNetworkList(handle, ref item.Id, 0, IntPtr.Zero, out networks));
+                        if (error != 0)
+                        {
+                            if (error == 5 || count == 1) Check(error);
+                            continue;
+                        }
+                        if (networks == IntPtr.Zero) continue;
+                        int total = Math.Min(512, Marshal.ReadInt32(networks));
+                        int networkStride = Marshal.SizeOf(typeof(AvailableNetwork));
+                        for (int j = 0; j < total && !token.IsCancellationRequested; j++)
+                        {
+                            var n = (AvailableNetwork)Marshal.PtrToStructure(IntPtr.Add(networks, 8 + j * networkStride), typeof(AvailableNetwork));
+                            if (n.SsidLength == 0 || n.SsidLength > 32) continue;
+                            string key = Convert.ToBase64String(n.Ssid, 0, (int)n.SsidLength);
+                            string name = System.Text.Encoding.UTF8.GetString(n.Ssid, 0, (int)n.SsidLength).Trim('\0').Trim();
+                            if (name.Length == 0) continue;
+                            Profile row;
+                            if (!result.TryGetValue(key, out row))
+                                result.Add(key, row = new Profile { Name = name });
+                            bool connected = (n.Flags & 1) != 0;
+                            bool hasProfile = (n.Flags & 2) != 0 && !string.IsNullOrEmpty(n.Profile);
+                            if (hasProfile && (row.ProfileName == null || connected || !row.Connected && n.Signal >= row.Signal))
+                            { row.Adapter = item.Id; row.ProfileName = n.Profile; }
+                            row.Connected |= connected;
+                            row.Signal = Math.Max(row.Signal, Math.Min(100u, n.Signal));
+                        }
+                    }
+                    finally { if (networks != IntPtr.Zero) WlanFreeMemory(networks); }
+                }
+            }
+            finally
+            {
+                if (registered) Trace(diagnostic, "Anular WLAN", WlanRegisterNotification(handle, 0, 0, null,
+                    IntPtr.Zero, IntPtr.Zero, out previous));
+                if (interfaces != IntPtr.Zero) WlanFreeMemory(interfaces);
+                if (handle != IntPtr.Zero) Trace(diagnostic, "WlanCloseHandle", WlanCloseHandle(handle, IntPtr.Zero));
+                GC.KeepAlive(notify);
+            }
+            return new List<Profile>(result.Values);
+        }
+
+        static uint Trace(Action<string, uint> diagnostic, string call, uint status)
+        {
+            if (diagnostic != null) diagnostic(call, status);
+            return status;
+        }
+
+        internal static bool LocationDenied()
+        {
+            const string key = @"\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location";
+            return IsLocationDenied("HKEY_CURRENT_USER" + key) || IsLocationDenied("HKEY_LOCAL_MACHINE" + key);
+        }
+
+        static bool IsLocationDenied(string key)
+        {
+            return string.Equals(Registry.GetValue(key, "Value", null) as string, "Deny", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static void Connect(Profile profile)
+        {
+            IntPtr handle = IntPtr.Zero;
+            try
+            {
+                uint negotiated;
+                Check(WlanOpenHandle(2, IntPtr.Zero, out negotiated, out handle));
+                var adapter = profile.Adapter;
+                var connection = new Connection { Mode = 0, Profile = profile.ProfileName, BssType = 3 };
+                Check(WlanConnect(handle, ref adapter, ref connection, IntPtr.Zero));
+            }
+            finally { if (handle != IntPtr.Zero) WlanCloseHandle(handle, IntPtr.Zero); }
+        }
+    }
+
     // Interruptores reales del Centro de Control: Wi-Fi, Bluetooth, Compartir en proximidad y No molestar.
     // Adaptado del Centro de Control de MacDock (MIT). Ver LICENSE.
     // Wi-Fi y Bluetooth usan la API oficial de Windows (Windows.Devices.Radios), cargada por reflexion
@@ -158,7 +354,7 @@ namespace MacDock
                         var det = cpT.GetProperty("WlanConnectionProfileDetails").GetValue(p, null);
                         if (det != null) ssid = (string)det.GetType().GetMethod("GetConnectedSsid").Invoke(det, null);
                     }
-                    catch { }
+                    catch (Exception ex) { Program.Log(ex); }
                     if (string.IsNullOrEmpty(ssid)) ssid = (string)cpT.GetProperty("ProfileName").GetValue(p, null);
                     if (!string.IsNullOrEmpty(ssid)) { found = ssid; break; }
                 }
@@ -196,6 +392,164 @@ namespace MacDock
             catch (Exception ex) { Program.Log(ex); }
             btNames = names; btNamesAt = DateTime.Now;
             return new List<string>(names);
+        }
+
+        internal sealed class PairedBluetooth
+        {
+            internal string Name;
+            internal bool? Connected;
+            internal DeviceGlyph Glyph;
+        }
+
+        internal static List<PairedBluetooth> ReadPairedBluetooth(System.Threading.CancellationToken token)
+        {
+            var list = new List<PairedBluetooth>();
+            if (token.IsCancellationRequested) return list;
+            if (!Init()) throw new InvalidOperationException("Bluetooth no está disponible.");
+            var info = WinRt("Windows.Devices.Enumeration.DeviceInformation");
+            var collection = WinRt("Windows.Devices.Enumeration.DeviceInformationCollection");
+            var kind = WinRt("Windows.Devices.Enumeration.DeviceInformationKind");
+            var find = info.GetMethod("FindAllAsync", new[] { typeof(string), typeof(IEnumerable<string>), kind });
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            const string connectedKey = "System.Devices.Aep.IsConnected";
+            const string addressKey = "System.Devices.Aep.DeviceAddress";
+            foreach (string api in new[] { "BluetoothDevice", "BluetoothLEDevice" })
+            {
+                if (token.IsCancellationRequested) return list;
+                var type = WinRt("Windows.Devices.Bluetooth." + api);
+                var selector = (string)type.GetMethod("GetDeviceSelectorFromPairingState").Invoke(null, new object[] { true });
+                var results = Await(find.Invoke(null, new object[] { selector, new[] { connectedKey, addressKey },
+                    Enum.ToObject(kind, 5) }), collection) as IEnumerable;
+                if (results == null) throw new InvalidOperationException("Windows no devolvió los dispositivos Bluetooth emparejados.");
+                try
+                {
+                    foreach (var item in results)
+                    {
+                        try
+                        {
+                            if (token.IsCancellationRequested) return list;
+                            string name = (string)info.GetProperty("Name").GetValue(item, null);
+                            if (string.IsNullOrEmpty(name)) continue;
+                            string id = (string)info.GetProperty("Id").GetValue(item, null);
+                            bool? connected = null;
+                            var props = info.GetProperty("Properties").GetValue(item, null);
+                            try
+                            {
+                                var values = props as IEnumerable<KeyValuePair<string,object>>;
+                                if (values != null)
+                                    foreach (var pair in values)
+                                    {
+                                        if (pair.Key == connectedKey && pair.Value is bool) connected = (bool)pair.Value;
+                                        if (pair.Key == addressKey && pair.Value is string && ((string)pair.Value).Length != 0) id = (string)pair.Value;
+                                    }
+                            }
+                            finally { ReleaseProjected(props); }
+                            if (id == null || !seen.Add(id)) continue;
+                            list.Add(new PairedBluetooth { Name = name, Connected = connected, Glyph = BluetoothGlyph(name) });
+                        }
+                        finally { ReleaseProjected(item); }
+                    }
+                }
+                finally { ReleaseProjected(results); }
+            }
+            return list;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct BluetoothSearch
+        {
+            public int Size;
+            public int Authenticated, Remembered, Unknown, Connected, Inquiry;
+            public byte Timeout;
+            public IntPtr Radio;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct BluetoothTime
+        {
+            public ushort Year, Month, DayOfWeek, Day, Hour, Minute, Second, Milliseconds;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct BluetoothDevice
+        {
+            public int Size;
+            public ulong Address;
+            public uint Class;
+            public int Connected, Remembered, Authenticated;
+            public BluetoothTime LastSeen, LastUsed;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 248)] public string Name;
+        }
+
+        [DllImport("bthprops.cpl", SetLastError = true)] static extern IntPtr BluetoothFindFirstDevice(ref BluetoothSearch search, ref BluetoothDevice device);
+        [DllImport("bthprops.cpl", SetLastError = true)] static extern bool BluetoothFindNextDevice(IntPtr handle, ref BluetoothDevice device);
+        [DllImport("bthprops.cpl", SetLastError = true)] static extern bool BluetoothFindDeviceClose(IntPtr handle);
+
+        static readonly object inquiryGate = new object();
+
+        internal static List<PairedBluetooth> ReadNearbyBluetooth(System.Threading.CancellationToken token, Action<string, int> diagnostic = null)
+        {
+            var list = new List<PairedBluetooth>();
+            while (!token.IsCancellationRequested)
+            {
+                if (System.Threading.Monitor.TryEnter(inquiryGate, 50))
+                {
+                    try { if (!token.IsCancellationRequested) DiscoverBluetooth(token, diagnostic, list); }
+                    finally { System.Threading.Monitor.Exit(inquiryGate); }
+                    break;
+                }
+            }
+            return list;
+        }
+
+        static void DiscoverBluetooth(System.Threading.CancellationToken token, Action<string, int> diagnostic, List<PairedBluetooth> list)
+        {
+            var search = new BluetoothSearch { Size = Marshal.SizeOf(typeof(BluetoothSearch)), Unknown = 1, Inquiry = 1, Timeout = 4 };
+            var device = new BluetoothDevice { Size = Marshal.SizeOf(typeof(BluetoothDevice)) };
+            // Windows finishes the blocking inquiry itself; closing the drawer prevents further enumeration and publication.
+            IntPtr handle = BluetoothFindFirstDevice(ref search, ref device);
+            int status = handle == IntPtr.Zero ? Marshal.GetLastWin32Error() : 0;
+            if (diagnostic != null) diagnostic("BluetoothFindFirstDevice", status);
+            if (handle == IntPtr.Zero)
+            {
+                if (status != 259 && status != 1168) throw new System.ComponentModel.Win32Exception(status);
+                return;
+            }
+            try
+            {
+                var seen = new HashSet<ulong>();
+                while (!token.IsCancellationRequested)
+                {
+                    if (device.Authenticated == 0 && device.Remembered == 0 && seen.Add(device.Address))
+                    {
+                        string name = string.IsNullOrWhiteSpace(device.Name) ? "Dispositivo sin nombre" : device.Name;
+                        list.Add(new PairedBluetooth { Name = name, Connected = device.Connected != 0, Glyph = BluetoothGlyph(name) });
+                    }
+                    bool more = BluetoothFindNextDevice(handle, ref device);
+                    status = more ? 0 : Marshal.GetLastWin32Error();
+                    if (diagnostic != null) diagnostic("BluetoothFindNextDevice", status);
+                    if (!more) break;
+                }
+            }
+            finally
+            {
+                status = BluetoothFindDeviceClose(handle) ? 0 : Marshal.GetLastWin32Error();
+                if (diagnostic != null) diagnostic("BluetoothFindDeviceClose", status);
+            }
+        }
+
+        static DeviceGlyph BluetoothGlyph(string name)
+        {
+            name = name.ToLowerInvariant();
+            if (name.Contains("headphone") || name.Contains("headset") || name.Contains("auricular") || name.Contains("airpods")) return DeviceGlyph.Headset;
+            if (name.Contains("keyboard") || name.Contains("teclado")) return DeviceGlyph.Keyboard;
+            if (name.Contains("mouse") || name.Contains("ratón")) return DeviceGlyph.Mouse;
+            return DeviceGlyph.Device;
+        }
+
+        static void ReleaseProjected(object value)
+        {
+            if (value != null && Marshal.IsComObject(value)) Marshal.ReleaseComObject(value);
         }
 
         // ---- Compartir en proximidad (Configuracion > Sistema > Compartir en proximidad) ----
